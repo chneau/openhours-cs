@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
@@ -22,38 +23,70 @@ public sealed class OpenHours
     private static readonly Lock _poolLock = new();
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, OpenHours> _internPool = new(System.Environment.ProcessorCount * 4, 256, StringComparer.Ordinal);
     private const int MinutesPerWeek = 10080;
+    private const int BitmaskWords = 158;
 
-    private static readonly OpenHours _empty = new("", [], default);
-    private static readonly OpenHours _alwaysOpen = CreateAlwaysOpen();
+    private static readonly ulong[] _zeroMask = new ulong[BitmaskWords];
+    private static readonly ulong[] _fullMask = CreateFullMask();
+    private static readonly OpenHours _empty = new("", [], _zeroMask);
+    private static readonly OpenHours _alwaysOpen = new("24/7", [Pack(0, MinutesPerWeek)], _fullMask);
 
-    private static OpenHours CreateAlwaysOpen()
+    private static ulong[] CreateFullMask()
     {
-        var oh = new OpenHours("24/7", [new TimeWindow(0, MinutesPerWeek)], default);
-        for (int i = 0; i < 158; i++)
-        {
-            oh._bitmask[i] = ~0UL;
-        }
-        return oh;
+        var mask = new ulong[BitmaskWords];
+        Array.Fill(mask, ~0UL);
+        return mask;
     }
 
     private readonly string _expression;
-    private readonly TimeWindow[] _windows;
-    private Bitmask158 _bitmask;
+    // Windows packed as (start | end << 16); week-minute bounds are 0..10080,
+    // so a uint per window halves the backing allocation vs TimeWindow (two
+    // ints). The public Windows property unpacks a fresh TimeWindow[] clone.
+    private readonly uint[] _windows;
+    // Week bitmask, built lazily from `_windows` on the first IsOpen call.
+    // Kept out of the object body so schedules that are only parsed (e.g. the
+    // uncached stress workload) never allocate or zero the 1264-byte mask.
+    // Published with release/acquire semantics; concurrent builders produce
+    // identical immutable arrays, so whichever store wins is correct.
+    private ulong[]? _bitmask;
     // 0 = empty, 1 = always open (single 0..10080 window), 2 = normal.
     // Caching this classification avoids reloading the windows array and its
     // length (plus two window bounds) on every query.
     private readonly byte _kind;
 
     public string Raw => _expression;
-    public TimeWindow[] Windows => (TimeWindow[])_windows.Clone();
 
-    private OpenHours(string expression, TimeWindow[] windows, Bitmask158 bitmask)
+    public TimeWindow[] Windows
+    {
+        get
+        {
+            var result = new TimeWindow[_windows.Length];
+            for (int i = 0; i < result.Length; i++)
+            {
+                result[i] = Unpack(_windows[i]);
+            }
+            return result;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint Pack(int start, int end) => (uint)start | ((uint)end << 16);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int StartOf(uint window) => (int)(window & 0xFFFF);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int EndOf(uint window) => (int)(window >> 16);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static TimeWindow Unpack(uint window) => new(StartOf(window), EndOf(window));
+
+    private OpenHours(string expression, uint[] windows, ulong[]? bitmask)
     {
         _expression = expression;
         _windows = windows;
         _bitmask = bitmask;
         _kind = windows.Length == 0 ? (byte)0
-            : (windows.Length == 1 && windows[0].Start == 0 && windows[0].End == MinutesPerWeek) ? (byte)1
+            : (windows.Length == 1 && StartOf(windows[0]) == 0 && EndOf(windows[0]) == MinutesPerWeek) ? (byte)1
             : (byte)2;
     }
 
@@ -78,14 +111,18 @@ public sealed class OpenHours
     private const int FastMapWays = 2;
     private const int FastMapSize = FastMapSets * FastMapWays;
 
+    private struct JsonMemo
+    {
+        public byte[]? Bytes;
+        public OpenHours? Val;
+    }
+
     [ThreadStatic]
     private static FastEntry _fastEntry;
     [ThreadStatic]
     private static FastEntry[]? _fastMap;
     [ThreadStatic]
-    private static byte[]? _fastJsonBytes;
-    [ThreadStatic]
-    private static OpenHours? _fastJsonVal;
+    private static JsonMemo _fastJsonMemo;
 
     // Exact ordinal UTF-16 equality without the non-inlined string.Equals
     // machinery: the hashed keys are typically short, so compare them a
@@ -143,7 +180,7 @@ public sealed class OpenHours
         ref byte ar = ref MemoryMarshal.GetReference(a);
         ref byte br = ref MemoryMarshal.GetArrayDataReference(b);
         int i = 0;
-        if (Vector256.IsHardwareAccelerated)
+        if (Vector256.IsHardwareAccelerated && len >= 32)
         {
             for (; i + 32 <= len; i += 32)
             {
@@ -152,13 +189,41 @@ public sealed class OpenHours
                     return false;
                 }
             }
-        }
-        for (; i + 16 <= len; i += 16)
-        {
-            if ((Vector128.LoadUnsafe(ref ar, (nuint)i) ^ Vector128.LoadUnsafe(ref br, (nuint)i)) != Vector128<byte>.Zero)
+            if (i < len)
             {
-                return false;
+                // Overlapping final 16-byte chunk covers the remaining 1..31
+                // bytes without reading past the end of either buffer.
+                int tail = len - 16;
+                return (Vector128.LoadUnsafe(ref ar, (nuint)tail) ^ Vector128.LoadUnsafe(ref br, (nuint)tail)) == Vector128<byte>.Zero;
             }
+            return true;
+        }
+        if (len >= 16)
+        {
+            for (; i + 16 <= len; i += 16)
+            {
+                if ((Vector128.LoadUnsafe(ref ar, (nuint)i) ^ Vector128.LoadUnsafe(ref br, (nuint)i)) != Vector128<byte>.Zero)
+                {
+                    return false;
+                }
+            }
+            if (i < len)
+            {
+                int tail = len - 16;
+                return (Vector128.LoadUnsafe(ref ar, (nuint)tail) ^ Vector128.LoadUnsafe(ref br, (nuint)tail)) == Vector128<byte>.Zero;
+            }
+            return true;
+        }
+        if (len >= 8)
+        {
+            ulong x = Unsafe.ReadUnaligned<ulong>(ref ar);
+            ulong y = Unsafe.ReadUnaligned<ulong>(ref br);
+            if (len > 8)
+            {
+                x ^= Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref ar, len - 8));
+                y ^= Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref br, len - 8));
+            }
+            return x == y;
         }
         for (; i < len; i++)
         {
@@ -383,19 +448,19 @@ public sealed class OpenHours
     }
 
     // The UTF-8 decode memo (last payload bytes + decoded instance) is kept in
-    // two flat ThreadStatic fields, so a repeated payload costs no extra heap
-    // indirection: one byte-array load plus one vectorised span compare skips
-    // the quote checks, escape scan, UTF-8 -> UTF-16 transcode and intern-pool
-    // lookup.
+    // one ThreadStatic struct, so a repeated payload costs a single TLS load
+    // plus one vectorised span compare and skips the quote checks, escape scan,
+    // UTF-8 -> UTF-16 transcode and intern-pool lookup.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static OpenHours? DecodeJson(ReadOnlySpan<byte> utf8Json)
     {
         // Fast path: exact match against the last decoded payload (quotes
         // included), so a hit needs no quote checks, slicing or length test.
-        var bytes = _fastJsonBytes;
+        var memo = _fastJsonMemo;
+        var bytes = memo.Bytes;
         if (bytes is not null && BytesEqual(utf8Json, bytes))
         {
-            return _fastJsonVal!;
+            return memo.Val!;
         }
         return DecodeJsonMiss(utf8Json);
     }
@@ -422,8 +487,7 @@ public sealed class OpenHours
                 }
                 var parsed = Parse(chars);
                 _fastEntry = new FastEntry { Key = parsed.Raw, Val = parsed };
-                _fastJsonBytes = utf8Json.ToArray();
-                _fastJsonVal = parsed;
+                _fastJsonMemo = new JsonMemo { Bytes = utf8Json.ToArray(), Val = parsed };
                 return parsed;
             }
         }
@@ -454,12 +518,170 @@ public sealed class OpenHours
         return s is not null ? Parse(s) : null;
     }
 
+    // Fast path for the dominant simple expression shape
+    // "Dd[-Dd] HH:MM-HH:MM" (e.g. "Mo-Fr 06:00-18:00"), which covers most
+    // real-world and stress-benchmark inputs without allocating rule buffers
+    // or running the general multi-rule/min-max baker. Any expression that
+    // does not match this exact grammar (including overnight ranges, lists,
+    // exclusions, full day names and alternative spacing) falls back to the
+    // general parser below, so semantics are identical.
+    [SkipLocalsInit]
+    private static bool TryParseSimple(ReadOnlySpan<char> trimmed, string rawExpression, out OpenHours result)
+    {
+        result = null!;
+        if (trimmed.Length < 14) return false;
+
+        int space = trimmed.IndexOf(' ');
+        if (space != 2 && space != 5) return false;
+
+        var dayPart = trimmed[..space];
+        var timePart = trimmed[(space + 1)..];
+        if (timePart.Length != 11 || timePart[2] != ':' || timePart[5] != '-' || timePart[8] != ':')
+        {
+            return false;
+        }
+
+        int dayMask;
+        if (space == 2)
+        {
+            int d = FastDay(dayPart[0], dayPart[1]);
+            if (d < 0) return false;
+            dayMask = 1 << d;
+        }
+        else
+        {
+            if (dayPart[2] != '-') return false;
+            int d0 = FastDay(dayPart[0], dayPart[1]);
+            int d1 = FastDay(dayPart[3], dayPart[4]);
+            if (d0 < 0 || d1 < 0) return false;
+            int mask = 0;
+            int curr = d0;
+            while (true)
+            {
+                mask |= 1 << curr;
+                if (curr == d1) break;
+                curr = (curr + 1) % 7;
+            }
+            dayMask = mask;
+        }
+
+        if (!TryParseHHMM(timePart[..5], out int s)) return false;
+        if (!TryParseHHMMEnd(timePart[6..], out int e)) return false;
+        if (s >= e) return false; // overnight / all-day / zero-length: general path
+
+        // Adjacent days can only merge into one window when both edges touch
+        // midnight (s == 0 && e == 1440); otherwise the day-ordered list is
+        // already sorted and disjoint, so fill the exact-size array directly.
+        if (s != 0 || e != 1440)
+        {
+            int count = BitOperations.PopCount((uint)dayMask);
+            var windows = new uint[count];
+            int w = 0;
+            for (int day = 0; day < 7; day++)
+            {
+                if ((dayMask & (1 << day)) == 0) continue;
+                int baseMin = day * 1440;
+                windows[w++] = Pack(baseMin + s, baseMin + e);
+            }
+            result = new OpenHours(rawExpression, windows, null);
+            return true;
+        }
+
+        Span<TimeWindow> tmp = stackalloc TimeWindow[7];
+        int n = 0;
+        for (int day = 0; day < 7; day++)
+        {
+            if ((dayMask & (1 << day)) == 0) continue;
+            int baseMin = day * 1440;
+            tmp[n++] = new TimeWindow(baseMin + s, baseMin + e);
+        }
+
+        // Same linear merge as MergeInPlace: day order is already sorted.
+        int write = 1;
+        for (int i = 1; i < n; i++)
+        {
+            if (tmp[i].Start <= tmp[write - 1].End)
+            {
+                if (tmp[i].End > tmp[write - 1].End)
+                {
+                    tmp[write - 1] = new TimeWindow(tmp[write - 1].Start, tmp[i].End);
+                }
+            }
+            else
+            {
+                tmp[write++] = tmp[i];
+            }
+        }
+
+        var merged = new uint[write];
+        for (int i = 0; i < write; i++)
+        {
+            merged[i] = Pack(tmp[i].Start, tmp[i].End);
+        }
+        result = new OpenHours(rawExpression, merged, null);
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int FastDay(char c0, char c1)
+    {
+        char a = (char)(c0 | 0x20);
+        char b = (char)(c1 | 0x20);
+        return ((a << 8) | b) switch
+        {
+            ('m' << 8) | 'o' => 0,
+            ('t' << 8) | 'u' => 1,
+            ('w' << 8) | 'e' => 2,
+            ('t' << 8) | 'h' => 3,
+            ('f' << 8) | 'r' => 4,
+            ('s' << 8) | 'a' => 5,
+            ('s' << 8) | 'u' => 6,
+            _ => -1,
+        };
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TryParseHHMM(ReadOnlySpan<char> s, out int minutes)
+    {
+        uint h0 = (uint)(s[0] - '0');
+        uint h1 = (uint)(s[1] - '0');
+        uint m0 = (uint)(s[3] - '0');
+        uint m1 = (uint)(s[4] - '0');
+        if ((h0 | h1 | m0 | m1) > 9) { minutes = 0; return false; }
+        int h = (int)(h0 * 10 + h1);
+        int m = (int)(m0 * 10 + m1);
+        if (h >= 24 || m >= 60) { minutes = 0; return false; }
+        minutes = h * 60 + m;
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TryParseHHMMEnd(ReadOnlySpan<char> s, out int minutes)
+    {
+        uint h0 = (uint)(s[0] - '0');
+        uint h1 = (uint)(s[1] - '0');
+        uint m0 = (uint)(s[3] - '0');
+        uint m1 = (uint)(s[4] - '0');
+        if ((h0 | h1 | m0 | m1) > 9) { minutes = 0; return false; }
+        int h = (int)(h0 * 10 + h1);
+        int m = (int)(m0 * 10 + m1);
+        if (h == 24 && m == 0) { minutes = 1440; return true; }
+        if (h >= 24 || m >= 60) { minutes = 0; return false; }
+        minutes = h * 60 + m;
+        return true;
+    }
+
     // [SkipLocalsInit] is sound here: every stackalloc slot in this method and
     // the callees it feeds (Bake/SubtractInPlace write each entry before it is
     // read) is fully initialised before use, so the JIT's zero-init is wasted.
     [SkipLocalsInit]
     private static OpenHours ParseUncached(string rawExpression, string trimmed)
     {
+        if (TryParseSimple(trimmed, rawExpression, out var simple))
+        {
+            return simple;
+        }
+
         Span<OpeningRule> rules = stackalloc OpeningRule[8];
         int ruleCount = 0;
 
@@ -493,17 +715,17 @@ public sealed class OpenHours
         }
 
         var baked = Bake(rules[..ruleCount]);
-        var oh = new OpenHours(rawExpression, baked, default);
-        BakeBitmask(baked, ref oh._bitmask);
-        return oh;
+        return new OpenHours(rawExpression, baked, null);
     }
 
-    private static void BakeBitmask(TimeWindow[] windows, ref Bitmask158 bm)
+    private static void BakeBitmask(uint[] windows, ulong[] bm)
     {
-        foreach (var w in windows)
+        foreach (uint w in windows)
         {
-            int start = w.Start < 0 ? 0 : w.Start;
-            int end = w.End > MinutesPerWeek ? MinutesPerWeek : w.End;
+            int start = StartOf(w);
+            int end = EndOf(w);
+            if (start < 0) start = 0;
+            if (end > MinutesPerWeek) end = MinutesPerWeek;
             if (start >= end) continue;
 
             int startWord = start >> 6;
@@ -855,7 +1077,7 @@ public sealed class OpenHours
     }
 
     [SkipLocalsInit]
-    private static TimeWindow[] Bake(ReadOnlySpan<OpeningRule> rules)
+    private static uint[] Bake(ReadOnlySpan<OpeningRule> rules)
     {
         Span<TimeWindow> openBuf = stackalloc TimeWindow[32];
         int openCount = 0;
@@ -916,8 +1138,11 @@ public sealed class OpenHours
             }
         }
 
-        var result = new TimeWindow[openCount];
-        openBuf[..openCount].CopyTo(result);
+        var result = new uint[openCount];
+        for (int i = 0; i < openCount; i++)
+        {
+            result[i] = Pack(openBuf[i].Start, openBuf[i].End);
+        }
         return result;
     }
 
@@ -1009,13 +1234,23 @@ public sealed class OpenHours
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool IsOpen(DateTime dateTime)
     {
-        // The bitmask and the window array are built together, so the mask is
-        // all-zero exactly when there are no windows. Testing the bit alone is
-        // therefore equivalent to the previous explicit "_windows.Length == 0"
-        // guard and avoids touching the (array-typed) windows field here.
+        var bm = Volatile.Read(ref _bitmask);
+        if (bm is null) bm = BuildMask();
         ulong totalMinutes = (ulong)dateTime.Ticks / (ulong)TimeSpan.TicksPerMinute;
         int weekMinute = (int)(totalMinutes % (ulong)MinutesPerWeek);
-        return (_bitmask[weekMinute >> 6] & (1UL << (weekMinute & 63))) != 0;
+        return (Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(bm), weekMinute >> 6) & (1UL << (weekMinute & 63))) != 0;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private ulong[] BuildMask()
+    {
+        var cached = Volatile.Read(ref _bitmask);
+        if (cached is not null) return cached;
+
+        var bm = new ulong[BitmaskWords];
+        BakeBitmask(_windows, bm);
+        Volatile.Write(ref _bitmask, bm);
+        return bm;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1030,17 +1265,23 @@ public sealed class OpenHours
         var (min, totalMinutes) = GetWeekMinute(ticks);
         int n = _windows.Length;
         int idx = FindFirstWindowStartingAtOrAfter(min);
-        if (idx >= n || _windows[idx].Start > min)
+        if (idx >= n)
         {
             return null;
         }
 
-        ref readonly var window = ref _windows[idx];
-        int diffMin = window.End - min;
-
-        if (idx == n - 1 && window.End == MinutesPerWeek && _windows[0].Start == 0)
+        uint window = _windows[idx];
+        int windowStart = StartOf(window);
+        int windowEnd = EndOf(window);
+        if (windowStart > min)
         {
-            diffMin = (MinutesPerWeek - min) + _windows[0].End;
+            return null;
+        }
+        int diffMin = windowEnd - min;
+
+        if (idx == n - 1 && windowEnd == MinutesPerWeek && StartOf(_windows[0]) == 0)
+        {
+            diffMin = (MinutesPerWeek - min) + EndOf(_windows[0]);
         }
 
         return dt.AddTicks((totalMinutes + diffMin) * TimeSpan.TicksPerMinute - ticks);
@@ -1053,12 +1294,12 @@ public sealed class OpenHours
 
         long ticks = from.Ticks;
         var (t, totalMinutes) = GetWeekMinute(ticks);
-        int e = TblRef(EnsureTbl(), t);
+        uint e = TblRef(EnsureTbl(), t);
         if ((e & TblOpenBit) != 0)
         {
             return TimeSpan.Zero;
         }
-        return new TimeSpan((totalMinutes + (e & (TblOpenBit - 1))) * TimeSpan.TicksPerMinute - ticks);
+        return new TimeSpan((totalMinutes + (int)(e & TblMinMask)) * TimeSpan.TicksPerMinute - ticks);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1094,48 +1335,48 @@ public sealed class OpenHours
         long ticks = from.Ticks;
         var (t, totalMinutes) = GetWeekMinute(ticks);
         long subMinuteTicks = ticks - totalMinutes * TimeSpan.TicksPerMinute;
-        var tbl = EnsureTbl();
-        int e = TblRef(tbl, t);
-        int totalDelta;
-        int nextStart;
+        ref uint table = ref MemoryMarshal.GetArrayDataReference(EnsureTbl());
+        uint e = Unsafe.Add(ref table, t);
+        int delta;
         if ((e & TblOpenBit) != 0)
         {
-            int remMin = e & (TblOpenBit - 1);
-            long remTicks = (long)remMin * TimeSpan.TicksPerMinute - subMinuteTicks;
-            if (remTicks >= durTicks) return 0;
+            int remMin = (int)(e & TblMinMask);
+            if ((long)remMin * TimeSpan.TicksPerMinute - subMinuteTicks >= durTicks) return 0;
 
+            delta = remMin;
             int closedAt = t + remMin;
             if (closedAt >= MinutesPerWeek) closedAt -= MinutesPerWeek;
-            int gap = TblRef(tbl, closedAt) & (TblOpenBit - 1);
-            totalDelta = remMin + gap;
-            nextStart = closedAt + gap;
-            if (nextStart >= MinutesPerWeek) nextStart -= MinutesPerWeek;
+            t = closedAt;
+            e = Unsafe.Add(ref table, t);
         }
         else
         {
-            int gap = e & (TblOpenBit - 1);
-            totalDelta = gap;
-            nextStart = t + gap;
-            if (nextStart >= MinutesPerWeek) nextStart -= MinutesPerWeek;
+            delta = 0;
         }
 
-        while (totalDelta <= MinutesPerWeek)
+        // Each closed-minute entry packs the gap to the next open block (low
+        // 14 bits) and that block's length (bits 14+), so a single load per
+        // block both reaches and measures it.
+        while (true)
         {
-            int blockLen = TblRef(tbl, nextStart) & (TblOpenBit - 1);
-            if ((long)blockLen * TimeSpan.TicksPerMinute >= durTicks)
+            int gap = (int)(e & TblMinMask);
+            int runLen = (int)(e >> TblRunShift);
+            delta += gap;
+            if (delta > MinutesPerWeek) return -1;
+            if ((long)runLen * TimeSpan.TicksPerMinute >= durTicks)
             {
-                return (long)totalDelta * TimeSpan.TicksPerMinute - subMinuteTicks;
+                return (long)delta * TimeSpan.TicksPerMinute - subMinuteTicks;
             }
 
-            int blockEnd = nextStart + blockLen;
-            if (blockEnd >= MinutesPerWeek) blockEnd -= MinutesPerWeek;
-            int nextGap = TblRef(tbl, blockEnd) & (TblOpenBit - 1);
-            totalDelta += blockLen + nextGap;
-            nextStart = blockEnd + nextGap;
-            if (nextStart >= MinutesPerWeek) nextStart -= MinutesPerWeek;
+            delta += runLen;
+            if (delta > MinutesPerWeek) return -1;
+            int next = t + gap;
+            if (next >= MinutesPerWeek) next -= MinutesPerWeek;
+            next += runLen;
+            if (next >= MinutesPerWeek) next -= MinutesPerWeek;
+            t = next;
+            e = Unsafe.Add(ref table, t);
         }
-
-        return -1;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1150,9 +1391,9 @@ public sealed class OpenHours
 
         long ticks = dt.Ticks;
         var (t, totalMinutes) = GetWeekMinute(ticks);
-        int e = TblRef(EnsureTbl(), t);
+        uint e = TblRef(EnsureTbl(), t);
         bool open = (e & TblOpenBit) != 0;
-        return (open, new TimeSpan((totalMinutes + (e & (TblOpenBit - 1))) * TimeSpan.TicksPerMinute - ticks));
+        return (open, new TimeSpan((totalMinutes + (int)(e & TblMinMask)) * TimeSpan.TicksPerMinute - ticks));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1167,66 +1408,81 @@ public sealed class OpenHours
 
         long ticks = dt.Ticks;
         var (t, totalMinutes) = GetWeekMinute(ticks);
-        int e = TblRef(EnsureTbl(), t);
+        uint e = TblRef(EnsureTbl(), t);
         bool open = (e & TblOpenBit) != 0;
-        long durTicks = (totalMinutes + (e & (TblOpenBit - 1))) * TimeSpan.TicksPerMinute - ticks;
+        long durTicks = (totalMinutes + (int)(e & TblMinMask)) * TimeSpan.TicksPerMinute - ticks;
         return (open, dt.AddTicks(durTicks));
     }
 
-    // Lazily built per-minute transition table, packed to ushort so the old
-    // int[10080] footprint (40 KB/instance) drops to 20 KB, and published with
-    // Volatile.Write. tbl[m] = (open << 15) | minutes-to-next-transition, so a
-    // single 16-bit load answers both the open flag and the distance (the value
-    // is always 1..10080 < 2^15). That removes the extra bitmask load the old
-    // code needed alongside the table, and the Volatile fence removes the
-    // weak-memory publication hazard of the former plain _tbl field on interned,
+    // Lazily built per-minute transition table, published with Volatile.Write.
+    // Open minutes: TblOpenBit | minutes-to-close. Closed minutes: gap-to-next-
+    // open (low 14 bits) | next-open-block-length << 14. Both values are at
+    // most 10080 < 2^14, so one 32-bit load answers the open flag / distance
+    // for point queries (steps 3/6/7) and, for duration queries (steps 4/5),
+    // both the jump to the next open block and that block's length — halving
+    // the table loads per block. The Volatile fence removes the weak-memory
+    // publication hazard of the former plain _tbl field on interned,
     // thread-shared instances.
-    private const int TblOpenBit = 0x8000;
-    private ushort[]? _tbl;
+    private const uint TblOpenBit = 0x8000_0000;
+    private const uint TblMinMask = 0x3FFF;
+    private const int TblRunShift = 14;
+    private uint[]? _tbl;
 
     // Hot accessor kept tiny so the JIT inlines the common "table already
     // built" case straight into the query methods: one acquire-load plus a
     // null test, with the (rare, large) construction body pushed out to a
     // non-inlined builder. Previously every query paid a call to EnsureTbl.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private ushort[] EnsureTbl()
+    private uint[] EnsureTbl()
     {
         var cached = Volatile.Read(ref _tbl);
         return cached ?? BuildTbl();
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static ref ushort TblRef(ushort[] tbl, int minute) =>
+    private static ref uint TblRef(uint[] tbl, int minute) =>
         ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(tbl), minute);
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private ushort[] BuildTbl()
+    private uint[] BuildTbl()
     {
         var cached = Volatile.Read(ref _tbl);
         if (cached is not null) return cached;
 
         int n = _windows.Length;
-        var tbl = new ushort[MinutesPerWeek];
+        uint first = _windows[0];
+        int firstStart = StartOf(first), firstEnd = EndOf(first);
+        var tbl = new uint[MinutesPerWeek];
         for (int i = 0; i < n; i++)
         {
-            int s0 = _windows[i].Start, e0 = _windows[i].End;
+            uint wi = _windows[i];
+            int s0 = StartOf(wi), e0 = EndOf(wi);
             int blockEnd = e0;
-            if (i == n - 1 && e0 == MinutesPerWeek && _windows[0].Start == 0)
+            if (i == n - 1 && e0 == MinutesPerWeek && firstStart == 0)
             {
-                blockEnd = MinutesPerWeek + _windows[0].End;
+                blockEnd = MinutesPerWeek + firstEnd;
             }
-            for (int m = s0; m < e0; m++) tbl[m] = (ushort)(TblOpenBit | (blockEnd - m));
+            for (int m = s0; m < e0; m++) tbl[m] = TblOpenBit | (uint)(blockEnd - m);
         }
         for (int i = 0; i + 1 < n; i++)
         {
-            int a = _windows[i].End, b = _windows[i + 1].Start;
-            for (int m = a; m < b; m++) tbl[m] = (ushort)(b - m);
+            int a = EndOf(_windows[i]), b = StartOf(_windows[i + 1]);
+            int j = i + 1;
+            uint wj = _windows[j];
+            int js = StartOf(wj);
+            int blockEnd = EndOf(wj);
+            if (j == n - 1 && blockEnd == MinutesPerWeek && firstStart == 0)
+            {
+                blockEnd = MinutesPerWeek + firstEnd;
+            }
+            uint run = (uint)(blockEnd - js) << TblRunShift;
+            for (int m = a; m < b; m++) tbl[m] = run | (uint)(b - m);
         }
-        if (n > 0)
         {
-            int a = _windows[n - 1].End, b = _windows[0].Start;
-            for (int m = a; m < MinutesPerWeek; m++) tbl[m] = (ushort)((MinutesPerWeek - m) + b);
-            for (int m = 0; m < b; m++) tbl[m] = (ushort)(b - m);
+            int a = EndOf(_windows[n - 1]), b = firstStart;
+            uint run0 = (uint)(firstEnd - b) << TblRunShift;
+            for (int m = a; m < MinutesPerWeek; m++) tbl[m] = run0 | (uint)((MinutesPerWeek - m) + b);
+            for (int m = 0; m < b; m++) tbl[m] = run0 | (uint)(b - m);
         }
 
         // Idempotent publish with release semantics: concurrent builders compute
@@ -1243,7 +1499,7 @@ public sealed class OpenHours
         {
             for (int i = 0; i < n; i++)
             {
-                if (_windows[i].End > t) return i;
+                if (EndOf(_windows[i]) > t) return i;
             }
             return n;
         }
@@ -1254,7 +1510,7 @@ public sealed class OpenHours
         while (low <= high)
         {
             int mid = (low + high) >>> 1;
-            if (_windows[mid].End > t)
+            if (EndOf(_windows[mid]) > t)
             {
                 result = mid;
                 if (mid == 0) break;
@@ -1287,12 +1543,15 @@ public sealed class OpenHoursJsonConverter : JsonConverter<OpenHours>
     // expression repeatedly (e.g. bulk JSON loads). Bytes of the last decoded
     // UTF-8 JSON string value are cached so a repeated value skips both the
     // UTF-8 -> UTF-16 decode and the intern-pool dictionary lookup.
+    private struct JsonMemo
+    {
+        public byte[]? Bytes;
+        public int Len;
+        public OpenHours? Val;
+    }
+
     [ThreadStatic]
-    private static byte[]? _fastJsonBytes;
-    [ThreadStatic]
-    private static int _fastJsonLen;
-    [ThreadStatic]
-    private static OpenHours? _fastJsonVal;
+    private static JsonMemo _fastJsonMemo;
 
     [SkipLocalsInit]
     public override OpenHours? Read(
@@ -1316,7 +1575,8 @@ public sealed class OpenHoursJsonConverter : JsonConverter<OpenHours>
 
         // Fast path: same UTF-8 bytes as the previous value.
         int len = span.Length;
-        if (len == _fastJsonLen && _fastJsonVal is { } cached && _fastJsonBytes is { } buf && span.SequenceEqual(buf.AsSpan(0, len)))
+        var memo = _fastJsonMemo;
+        if (len == memo.Len && memo.Val is { } cached && memo.Bytes is { } buf && span.SequenceEqual(buf.AsSpan(0, len)))
         {
             return cached;
         }
@@ -1332,9 +1592,7 @@ public sealed class OpenHoursJsonConverter : JsonConverter<OpenHours>
 
         // Remember this value for the next read for an O(1) hit.
         byte[] buf2 = span.ToArray();
-        _fastJsonBytes = buf2;
-        _fastJsonLen = len;
-        _fastJsonVal = result;
+        _fastJsonMemo = new JsonMemo { Bytes = buf2, Len = len, Val = result };
         return result;
     }
 
