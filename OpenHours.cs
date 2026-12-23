@@ -1,6 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
-using System.Runtime.InteropServices;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -56,21 +57,6 @@ public sealed class OpenHours
             : (byte)2;
     }
 
-    // A single thread-local holder bundles the "last UTF-8 JSON payload seen on
-    // this thread" memo (full payload bytes + decoded instance) so a repeated
-    // payload costs one ThreadStatic read.
-    private sealed class JsonCache
-    {
-        public readonly byte[] JsonBytes;
-        public readonly OpenHours Val;
-
-        public JsonCache(byte[] jsonBytes, OpenHours val)
-        {
-            JsonBytes = jsonBytes;
-            Val = val;
-        }
-    }
-
     // The string-keyed parse memo. Bundling the key and value into one
     // thread-local struct keeps the hot lookup down to a single ThreadStatic
     // read (one TLS access, then register compares).
@@ -80,29 +66,109 @@ public sealed class OpenHours
         public OpenHours? Val;
     }
 
-    // Thread-local direct-mapped second-level cache for the interning path.
-    // The single-slot _fastEntry above handles repeated identical expressions;
-    // when several expressions alternate (e.g. parsing one location per
-    // iteration), this 128-slot table avoids hashing the full key and probing
-    // the shared ConcurrentDictionary on every call. Every hit is verified by
-    // content equality against the stored key, so hash collisions only cause
-    // an extra miss and never a wrong result.
-    private const int FastMapSize = 128;
-    private const int FastMapMask = FastMapSize - 1;
-
-    private sealed class FastMap
-    {
-        public readonly FastEntry[] Entries = new FastEntry[FastMapSize];
-    }
+    // Thread-local 2-way set-associative second-level cache for the interning
+    // path. The single-slot _fastEntry above handles repeated identical
+    // expressions; when several expressions alternate (e.g. parsing one
+    // location per iteration), this table avoids hashing the full key and
+    // probing the shared ConcurrentDictionary on every call. Every hit is
+    // verified by content equality against the stored key, so hash collisions
+    // only cause an extra miss and never a wrong result.
+    private const int FastMapSets = 256;
+    private const int FastMapSetMask = FastMapSets - 1;
+    private const int FastMapWays = 2;
+    private const int FastMapSize = FastMapSets * FastMapWays;
 
     [ThreadStatic]
     private static FastEntry _fastEntry;
     [ThreadStatic]
-    private static FastMap? _fastMap;
+    private static FastEntry[]? _fastMap;
     [ThreadStatic]
-    private static int _lastL2Slot;
+    private static byte[]? _fastJsonBytes;
     [ThreadStatic]
-    private static JsonCache? _fastJson;
+    private static OpenHours? _fastJsonVal;
+
+    // Exact ordinal UTF-16 equality without the non-inlined string.Equals
+    // machinery: the hashed keys are typically short, so compare them a
+    // Vector128 (8 code units) at a time and finish the tail one char at a
+    // time. Callers have already ruled out reference equality and null.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool KeysEqualContent(string a, string b)
+    {
+        int len = b.Length;
+        if (a.Length != len)
+        {
+            return false;
+        }
+        ref char ar = ref MemoryMarshal.GetReference(a.AsSpan());
+        ref char br = ref MemoryMarshal.GetReference(b.AsSpan());
+        // Compare from the end first: scheduling expressions usually share a
+        // weekday prefix and differ in the trailing times, so mismatches are
+        // rejected by the final character or vector.
+        int i = len;
+        while (i > 0 && (i & 7) != 0)
+        {
+            i--;
+            if (Unsafe.Add(ref ar, i) != Unsafe.Add(ref br, i))
+            {
+                return false;
+            }
+        }
+        for (; i >= 8; i -= 8)
+        {
+            var va = Vector128.LoadUnsafe(ref Unsafe.As<char, ushort>(ref Unsafe.Add(ref ar, i - 8)));
+            var vb = Vector128.LoadUnsafe(ref Unsafe.As<char, ushort>(ref Unsafe.Add(ref br, i - 8)));
+            if ((va ^ vb) != Vector128<ushort>.Zero)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Vectorised exact byte equality (32-byte AVX2 chunks when available,
+    // 16-byte otherwise) for the JSON payload memo. Avoids the call into the
+    // general span SequenceEqual helper on the repeated-payload hot path.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool BytesEqual(ReadOnlySpan<byte> a, byte[] b)
+    {
+        int len = a.Length;
+        if (len != b.Length)
+        {
+            return false;
+        }
+        if (len == 0)
+        {
+            return true;
+        }
+        ref byte ar = ref MemoryMarshal.GetReference(a);
+        ref byte br = ref MemoryMarshal.GetArrayDataReference(b);
+        int i = 0;
+        if (Vector256.IsHardwareAccelerated)
+        {
+            for (; i + 32 <= len; i += 32)
+            {
+                if ((Vector256.LoadUnsafe(ref ar, (nuint)i) ^ Vector256.LoadUnsafe(ref br, (nuint)i)) != Vector256<byte>.Zero)
+                {
+                    return false;
+                }
+            }
+        }
+        for (; i + 16 <= len; i += 16)
+        {
+            if ((Vector128.LoadUnsafe(ref ar, (nuint)i) ^ Vector128.LoadUnsafe(ref br, (nuint)i)) != Vector128<byte>.Zero)
+            {
+                return false;
+            }
+        }
+        for (; i < len; i++)
+        {
+            if (Unsafe.Add(ref ar, i) != Unsafe.Add(ref br, i))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int FastHash(string s)
@@ -118,18 +184,15 @@ public sealed class OpenHours
             ulong a = Unsafe.ReadUnaligned<ulong>(ref Unsafe.As<char, byte>(ref baseRef));
             ulong b = Unsafe.ReadUnaligned<ulong>(ref Unsafe.As<char, byte>(ref Unsafe.Add(ref baseRef, len - 4)));
             ulong m = Unsafe.ReadUnaligned<ulong>(ref Unsafe.As<char, byte>(ref Unsafe.Add(ref baseRef, (len >> 1) - 2)));
-            ulong h = a ^ (b * 0x9E3779B97F4A7C15UL) ^ (m * 0xC2B2AE3D27D4EB4FUL) ^ (ulong)len;
-            h ^= h >> 33;
-            h *= 0xFF51AFD7ED558CCDUL;
-            h ^= h >> 33;
-            return (int)h & FastMapMask;
+            ulong h = (a ^ (b * 0x9E3779B97F4A7C15UL) ^ m ^ (ulong)len) * 0xFF51AFD7ED558CCDUL;
+            return (int)(h >> 56) & FastMapSetMask;
         }
         uint hash = (uint)len * 0x9E3779B1u;
         for (int i = 0; i < len; i++)
         {
             hash = (hash ^ s[i]) * 16777619u;
         }
-        return (int)((hash ^ (hash >> 16)) & FastMapMask);
+        return (int)((hash ^ (hash >> 16)) & FastMapSetMask);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -142,18 +205,47 @@ public sealed class OpenHours
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static OpenHours Parse(string? expression)
     {
-        if (expression is null || expression.Length == 0)
+        if (expression is null)
         {
             return _empty;
         }
 
         var e = _fastEntry;
-        if (ReferenceEquals(e.Key, expression) || e.Key == expression)
+        if (ReferenceEquals(e.Key, expression))
+        {
+            return e.Val!;
+        }
+
+        if (expression.Length == 0)
+        {
+            return _empty;
+        }
+
+        if (e.Key is not null && KeysEqualContent(e.Key, expression))
         {
             return e.Val!;
         }
 
         return ParseStringSlow(expression);
+    }
+
+    /// <summary>Parses an expression without consulting or populating the intern cache.</summary>
+    public static OpenHours ParseUncached(string? expression)
+    {
+        if (expression is null || expression.Length == 0)
+        {
+            return _empty;
+        }
+        var trimmed = expression.Trim();
+        if (trimmed.Length == 0)
+        {
+            return _empty;
+        }
+        if (trimmed.Length == 4 && (ReferenceEquals(trimmed, "24/7") || trimmed == "24/7"))
+        {
+            return _alwaysOpen;
+        }
+        return ParseUncached(expression, trimmed);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -167,22 +259,16 @@ public sealed class OpenHours
         var map = _fastMap;
         if (map is not null)
         {
-            int idx = FastHash(expression);
-            ref var slot = ref map.Entries[idx];
-            if (slot.Val is { } hit && (ReferenceEquals(slot.Key, expression) || slot.Key == expression))
+            int baseIdx = FastHash(expression) << 1;
+            ref var first = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(map), baseIdx);
+            if (first.Val is { } hit && (ReferenceEquals(first.Key, expression) || KeysEqualContent(first.Key!, expression)))
             {
-                // Promote to the single-slot L1 only when the same L2 slot is
-                // hit twice in a row; otherwise a cycling workload would pay
-                // a GC write-barrier store on every lookup.
-                if (_lastL2Slot == idx)
-                {
-                    _fastEntry = new FastEntry { Key = slot.Key, Val = hit };
-                }
-                else
-                {
-                    _lastL2Slot = idx;
-                }
                 return hit;
+            }
+            ref var second = ref Unsafe.Add(ref first, 1);
+            if (second.Val is { } hit2 && (ReferenceEquals(second.Key, expression) || KeysEqualContent(second.Key!, expression)))
+            {
+                return hit2;
             }
         }
 
@@ -227,8 +313,22 @@ public sealed class OpenHours
     private static void Remember(string key, OpenHours value)
     {
         _fastEntry = new FastEntry { Key = key, Val = value };
-        var map = _fastMap ??= new FastMap();
-        map.Entries[FastHash(key)] = new FastEntry { Key = key, Val = value };
+        var map = _fastMap ??= new FastEntry[FastMapSize];
+        int baseIdx = FastHash(key) << 1;
+        ref var first = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(map), baseIdx);
+        if (first.Val is null || ReferenceEquals(first.Key, key) || KeysEqualContent(first.Key!, key))
+        {
+            first = new FastEntry { Key = key, Val = value };
+            return;
+        }
+        ref var second = ref Unsafe.Add(ref first, 1);
+        if (second.Val is null || ReferenceEquals(second.Key, key) || KeysEqualContent(second.Key!, key))
+        {
+            second = new FastEntry { Key = key, Val = value };
+            return;
+        }
+        second = first;
+        first = new FastEntry { Key = key, Val = value };
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -282,19 +382,20 @@ public sealed class OpenHours
         }
     }
 
-    // The UTF-8 decode memo (last payload bytes + decoded instance) lives in a
-    // single ThreadStatic holder so a repeated payload costs one ThreadStatic
-    // read plus one vectorised span compare, skipping the quote checks, escape
-    // scan, UTF-8 -> UTF-16 transcode and the intern-pool lookup.
+    // The UTF-8 decode memo (last payload bytes + decoded instance) is kept in
+    // two flat ThreadStatic fields, so a repeated payload costs no extra heap
+    // indirection: one byte-array load plus one vectorised span compare skips
+    // the quote checks, escape scan, UTF-8 -> UTF-16 transcode and intern-pool
+    // lookup.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static OpenHours? DecodeJson(ReadOnlySpan<byte> utf8Json)
     {
         // Fast path: exact match against the last decoded payload (quotes
         // included), so a hit needs no quote checks, slicing or length test.
-        var f = _fastJson;
-        if (f is not null && utf8Json.SequenceEqual(f.JsonBytes))
+        var bytes = _fastJsonBytes;
+        if (bytes is not null && BytesEqual(utf8Json, bytes))
         {
-            return f.Val;
+            return _fastJsonVal!;
         }
         return DecodeJsonMiss(utf8Json);
     }
@@ -321,7 +422,8 @@ public sealed class OpenHours
                 }
                 var parsed = Parse(chars);
                 _fastEntry = new FastEntry { Key = parsed.Raw, Val = parsed };
-                _fastJson = new JsonCache(utf8Json.ToArray(), parsed);
+                _fastJsonBytes = utf8Json.ToArray();
+                _fastJsonVal = parsed;
                 return parsed;
             }
         }
@@ -924,7 +1026,8 @@ public sealed class OpenHours
     {
         if (_kind != 2) return null;
 
-        var (min, subMinuteTicks) = GetWeekMinute(dt);
+        long ticks = dt.Ticks;
+        var (min, totalMinutes) = GetWeekMinute(ticks);
         int n = _windows.Length;
         int idx = FindFirstWindowStartingAtOrAfter(min);
         if (idx >= n || _windows[idx].Start > min)
@@ -940,22 +1043,22 @@ public sealed class OpenHours
             diffMin = (MinutesPerWeek - min) + _windows[0].End;
         }
 
-        return dt.AddTicks((long)diffMin * TimeSpan.TicksPerMinute - subMinuteTicks);
+        return dt.AddTicks((totalMinutes + diffMin) * TimeSpan.TicksPerMinute - ticks);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public TimeSpan? GetTimeToOpen(DateTime from)
     {
-        if (_kind == 0) return null;
-        if (_kind == 1) return TimeSpan.Zero;
+        if (_kind != 2) return _kind == 0 ? null : TimeSpan.Zero;
 
-        var (t, subMinuteTicks) = GetWeekMinute(from);
+        long ticks = from.Ticks;
+        var (t, totalMinutes) = GetWeekMinute(ticks);
         int e = TblRef(EnsureTbl(), t);
         if ((e & TblOpenBit) != 0)
         {
             return TimeSpan.Zero;
         }
-        return new TimeSpan((long)(e & (TblOpenBit - 1)) * TimeSpan.TicksPerMinute - subMinuteTicks);
+        return new TimeSpan((totalMinutes + (e & (TblOpenBit - 1))) * TimeSpan.TicksPerMinute - ticks);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -988,7 +1091,9 @@ public sealed class OpenHours
         if (durTicks > (long)MinutesPerWeek * TimeSpan.TicksPerMinute) return -1;
         if (_kind == 1) return 0;
 
-        var (t, subMinuteTicks) = GetWeekMinute(from);
+        long ticks = from.Ticks;
+        var (t, totalMinutes) = GetWeekMinute(ticks);
+        long subMinuteTicks = ticks - totalMinutes * TimeSpan.TicksPerMinute;
         var tbl = EnsureTbl();
         int e = TblRef(tbl, t);
         int totalDelta;
@@ -1036,20 +1141,36 @@ public sealed class OpenHours
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public (bool IsOpen, TimeSpan Duration) NextDur(DateTime dt)
     {
-        if (_kind == 0) return (false, TimeSpan.Zero);
-        if (_kind == 1) return (true, new TimeSpan((long)MinutesPerWeek * TimeSpan.TicksPerMinute));
+        if (_kind != 2)
+        {
+            return _kind == 0
+                ? (false, TimeSpan.Zero)
+                : (true, new TimeSpan((long)MinutesPerWeek * TimeSpan.TicksPerMinute));
+        }
 
-        var (t, subMinuteTicks) = GetWeekMinute(dt);
+        long ticks = dt.Ticks;
+        var (t, totalMinutes) = GetWeekMinute(ticks);
         int e = TblRef(EnsureTbl(), t);
         bool open = (e & TblOpenBit) != 0;
-        return (open, new TimeSpan((long)(e & (TblOpenBit - 1)) * TimeSpan.TicksPerMinute - subMinuteTicks));
+        return (open, new TimeSpan((totalMinutes + (e & (TblOpenBit - 1))) * TimeSpan.TicksPerMinute - ticks));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public (bool IsOpen, DateTime NextDate) NextDate(DateTime dt)
     {
-        var (isOpen, dur) = NextDur(dt);
-        return (isOpen, dt.AddTicks(dur.Ticks));
+        if (_kind != 2)
+        {
+            return _kind == 0
+                ? (false, dt)
+                : (true, dt.AddTicks((long)MinutesPerWeek * TimeSpan.TicksPerMinute));
+        }
+
+        long ticks = dt.Ticks;
+        var (t, totalMinutes) = GetWeekMinute(ticks);
+        int e = TblRef(EnsureTbl(), t);
+        bool open = (e & TblOpenBit) != 0;
+        long durTicks = (totalMinutes + (e & (TblOpenBit - 1))) * TimeSpan.TicksPerMinute - ticks;
+        return (open, dt.AddTicks(durTicks));
     }
 
     // Lazily built per-minute transition table, packed to ushort so the old
@@ -1148,15 +1269,13 @@ public sealed class OpenHours
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static (int WeekMinute, long SubMinuteTicks) GetWeekMinute(DateTime dt)
+    private static (int WeekMinute, long TotalMinutes) GetWeekMinute(long ticks)
     {
-        long ticks = dt.Ticks;
         // Unsigned division: DateTime.Ticks is always >= 0, so this is exact and
         // lets the JIT use a single multiply-shift rather than sign-corrected ones.
-        ulong totalMinutes = (ulong)ticks / (ulong)TimeSpan.TicksPerMinute;
-        int weekMinute = (int)(totalMinutes % (ulong)MinutesPerWeek);
-        long subMinuteTicks = ticks - (long)totalMinutes * TimeSpan.TicksPerMinute;
-        return (weekMinute, subMinuteTicks);
+        long totalMinutes = (long)((ulong)ticks / (ulong)TimeSpan.TicksPerMinute);
+        int weekMinute = (int)((ulong)totalMinutes % (ulong)MinutesPerWeek);
+        return (weekMinute, totalMinutes);
     }
 
     public override string ToString() => _expression;

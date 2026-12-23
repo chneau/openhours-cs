@@ -293,6 +293,48 @@ public class OpenHoursTests
     }
 
     [Fact]
+    public void TestDecodeJsonMemoVectorBoundaries()
+    {
+        // Payloads whose lengths cross the 16/32-byte vector-compare boundaries,
+        // with same-length payloads that differ at the first and last byte.
+        const string baseExpr = "Mo 08:00-12:00";
+        for (int pad = 0; pad <= 64; pad++)
+        {
+            string leading = new string(';', pad) + baseExpr;
+            string trailing = baseExpr + new string(';', pad);
+            byte[] leadingJson = System.Text.Encoding.UTF8.GetBytes($"\"{leading}\"");
+            byte[] trailingJson = System.Text.Encoding.UTF8.GetBytes($"\"{trailing}\"");
+
+            var a = OpenHours.DecodeJson(leadingJson);
+            Assert.NotNull(a);
+            Assert.Equal(leading, a.Raw);
+            Assert.Same(a, OpenHours.DecodeJson(leadingJson));
+
+            var b = OpenHours.DecodeJson(trailingJson);
+            Assert.NotNull(b);
+            Assert.Equal(trailing, b.Raw);
+            Assert.Same(b, OpenHours.DecodeJson(trailingJson));
+        }
+    }
+
+    [Fact]
+    public void TestParseReturnsCanonicalInstanceForEqualContent()
+    {
+        var exprs = new string[300];
+        var first = new OpenHours?[exprs.Length];
+        for (int i = 0; i < exprs.Length; i++)
+        {
+            exprs[i] = $"Mo {i / 60:00}:{i % 60:00}-23:59";
+            first[i] = OpenHours.Parse(exprs[i]);
+        }
+        for (int i = 0; i < exprs.Length; i++)
+        {
+            var copy = new string(exprs[i].ToCharArray());
+            Assert.Same(first[i], OpenHours.Parse(copy));
+        }
+    }
+
+    [Fact]
     public void TestConcurrentEvaluations()
     {
         var oh = OpenHours.Parse("Mo-Fr 08:00-12:00, 13:00-17:00; Sa 08:00-12:00");
