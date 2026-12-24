@@ -99,6 +99,15 @@ public sealed class OpenHours
         public OpenHours? Val;
     }
 
+    // Immutable snapshot for the last parsed expression. A single reference
+    // read is faster than a [ThreadStatic] struct load, and publishing a fresh
+    // immutable object keeps concurrent readers safe without locks.
+    private sealed class FastSnapshot(string key, OpenHours val)
+    {
+        public readonly string Key = key;
+        public readonly OpenHours Val = val;
+    }
+
     // Thread-local 2-way set-associative second-level cache for the interning
     // path. The single-slot _fastEntry above handles repeated identical
     // expressions; when several expressions alternate (e.g. parsing one
@@ -111,18 +120,16 @@ public sealed class OpenHours
     private const int FastMapWays = 2;
     private const int FastMapSize = FastMapSets * FastMapWays;
 
-    private struct JsonMemo
+    private sealed class JsonSnapshot(byte[] bytes, OpenHours val)
     {
-        public byte[]? Bytes;
-        public OpenHours? Val;
+        public readonly byte[] Bytes = bytes;
+        public readonly OpenHours Val = val;
     }
 
-    [ThreadStatic]
-    private static FastEntry _fastEntry;
+    private static FastSnapshot? _fastEntry;
     [ThreadStatic]
     private static FastEntry[]? _fastMap;
-    [ThreadStatic]
-    private static JsonMemo _fastJsonMemo;
+    private static JsonSnapshot? _fastJsonMemo;
 
     // Exact ordinal UTF-16 equality without the non-inlined string.Equals
     // machinery: the hashed keys are typically short, so compare them a
@@ -275,20 +282,22 @@ public sealed class OpenHours
             return _empty;
         }
 
-        var e = _fastEntry;
-        if (ReferenceEquals(e.Key, expression))
+        var e = Volatile.Read(ref _fastEntry);
+        if (e is not null)
         {
-            return e.Val!;
+            if (ReferenceEquals(e.Key, expression))
+            {
+                return e.Val;
+            }
+            if (KeysEqualContent(e.Key, expression))
+            {
+                return e.Val;
+            }
         }
 
         if (expression.Length == 0)
         {
             return _empty;
-        }
-
-        if (e.Key is not null && KeysEqualContent(e.Key, expression))
-        {
-            return e.Val!;
         }
 
         return ParseStringSlow(expression);
@@ -377,7 +386,7 @@ public sealed class OpenHours
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void Remember(string key, OpenHours value)
     {
-        _fastEntry = new FastEntry { Key = key, Val = value };
+        Volatile.Write(ref _fastEntry, new FastSnapshot(key, value));
         var map = _fastMap ??= new FastEntry[FastMapSize];
         int baseIdx = FastHash(key) << 1;
         ref var first = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(map), baseIdx);
@@ -456,11 +465,10 @@ public sealed class OpenHours
     {
         // Fast path: exact match against the last decoded payload (quotes
         // included), so a hit needs no quote checks, slicing or length test.
-        var memo = _fastJsonMemo;
-        var bytes = memo.Bytes;
-        if (bytes is not null && BytesEqual(utf8Json, bytes))
+        var memo = Volatile.Read(ref _fastJsonMemo);
+        if (memo is not null && BytesEqual(utf8Json, memo.Bytes))
         {
-            return memo.Val!;
+            return memo.Val;
         }
         return DecodeJsonMiss(utf8Json);
     }
@@ -486,8 +494,8 @@ public sealed class OpenHours
                     chars[i] = (char)inner[i];
                 }
                 var parsed = Parse(chars);
-                _fastEntry = new FastEntry { Key = parsed.Raw, Val = parsed };
-                _fastJsonMemo = new JsonMemo { Bytes = utf8Json.ToArray(), Val = parsed };
+                Volatile.Write(ref _fastEntry, new FastSnapshot(parsed.Raw, parsed));
+                Volatile.Write(ref _fastJsonMemo, new JsonSnapshot(utf8Json.ToArray(), parsed));
                 return parsed;
             }
         }
