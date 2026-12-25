@@ -1178,7 +1178,7 @@ public sealed class OpenHours
         Span<TimeWindow> openBuf = stackalloc TimeWindow[32];
         int openCount = 0;
 
-        Span<TimeWindow> ruleBuf = stackalloc TimeWindow[16];
+        Span<TimeWindow> ruleBuf = stackalloc TimeWindow[32];
 
         foreach (ref readonly var rule in rules)
         {
