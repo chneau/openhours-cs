@@ -46,9 +46,9 @@ public sealed class OpenHours
     // Published with release/acquire semantics; concurrent builders produce
     // identical immutable arrays, so whichever store wins is correct.
     private uint[]? _windows;
-    // Week bitmask, built lazily from `_windows` on the first IsOpen call.
-    // Kept out of the object body so schedules that are only parsed (e.g. the
-    // uncached stress workload) never allocate or zero the 1264-byte mask.
+    // Week bitmask, built lazily from `_windows` on the first IsOpen call for
+    // general schedules. Simple schedules answer IsOpen directly from
+    // _simpleSpec and never allocate the 1264-byte mask at all.
     // Published with release/acquire semantics; concurrent builders produce
     // identical immutable arrays, so whichever store wins is correct.
     private ulong[]? _bitmask;
@@ -1328,10 +1328,31 @@ public sealed class OpenHours
     public bool IsOpen(DateTime dateTime)
     {
         var bm = Volatile.Read(ref _bitmask);
-        if (bm is null) return IsOpenSlow(dateTime);
+        if (bm is not null)
+        {
+            ulong totalMinutes = (ulong)dateTime.Ticks / (ulong)TimeSpan.TicksPerMinute;
+            int weekMinute = (int)(totalMinutes % (ulong)MinutesPerWeek);
+            return (Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(bm), weekMinute >> 6) & (1UL << (weekMinute & 63))) != 0;
+        }
+        if (_simpleSpec != 0) return IsOpenSimple(dateTime, _simpleSpec);
+        return IsOpenSlow(dateTime);
+    }
+
+    // Answers point queries for simple schedules (TryParseSimple) straight from
+    // the inline descriptor, without materialising the 1.2 KiB week bitmask.
+    // TryParseSimple only accepts start < end, so an overnight wrap can never
+    // reach this path (it falls back to the general parser and its bitmask).
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsOpenSimple(DateTime dateTime, uint spec)
+    {
         ulong totalMinutes = (ulong)dateTime.Ticks / (ulong)TimeSpan.TicksPerMinute;
         int weekMinute = (int)(totalMinutes % (ulong)MinutesPerWeek);
-        return (Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(bm), weekMinute >> 6) & (1UL << (weekMinute & 63))) != 0;
+        int day = weekMinute / 1440;
+        int minute = weekMinute - day * 1440;
+        int dayMask = (int)(spec & 0x7F);
+        int start = (int)((spec >> SimpleStartShift) & SimpleMinuteMask);
+        int end = (int)((spec >> SimpleEndShift) & SimpleMinuteMask);
+        return ((dayMask >> day) & 1) != 0 && (uint)(minute - start) < (uint)(end - start);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]

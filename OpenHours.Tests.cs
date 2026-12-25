@@ -389,6 +389,76 @@ public class OpenHoursTests
     }
 
     [Fact]
+    public void TestSimpleScheduleQueriesMatchWindowsAcrossWeek()
+    {
+        // Covers simple day masks (including week wrap), full-day/24/7 simple
+        // specs, and expressions with overnight semantics that must fall back
+        // to the general parser. Queries are repeated across the whole week so
+        // both first-query and steady-state paths are exercised.
+        var expressions = new[]
+        {
+            "Mo-Fr 08:00-17:00",
+            "Fr-Mo 08:00-17:00",
+            "Mo-Su 00:00-24:00",
+            "Mo 00:00-24:00",
+            "24/7",
+            "Mo 22:00-04:00",
+            "Su 22:00-04:00",
+            "Fr-Mo 22:00-04:00",
+            "Mo 00:00-00:00",
+        };
+
+        foreach (string expr in expressions)
+        {
+            var uncached = OpenHours.ParseUncached(expr);
+            var cached = OpenHours.Parse(expr);
+            var windows = uncached.Windows;
+
+            for (int m = 0; m < 10080; m++)
+            {
+                bool expected = false;
+                foreach (var w in windows)
+                {
+                    if (m >= w.Start && m < w.End)
+                    {
+                        expected = true;
+                        break;
+                    }
+                }
+
+                var t = MondayMidnight.AddMinutes(m);
+                Assert.Equal(expected, uncached.IsOpen(t));
+                Assert.Equal(expected, cached.IsOpen(t));
+            }
+
+            // Re-check after Windows materialisation and at sub-minute offsets.
+            var probe = MondayMidnight.AddMinutes(8 * 60 + 30).AddSeconds(30);
+            Assert.Equal(uncached.IsOpen(probe), cached.IsOpen(probe));
+            Assert.Equal(uncached.IsOpen(probe.AddMinutes(1)), cached.IsOpen(probe.AddMinutes(1)));
+        }
+    }
+
+    [Fact]
+    public void TestConcurrentSimpleQueries()
+    {
+        var oh = OpenHours.ParseUncached("Fr-Mo 08:00-17:00");
+        var expected = new bool[168];
+        for (int h = 0; h < expected.Length; h++)
+        {
+            expected[h] = oh.IsOpen(MondayMidnight.AddHours(h));
+        }
+
+        Parallel.For(0, 8, g =>
+        {
+            for (int i = 0; i < 1000; i++)
+            {
+                int h = (g * 1000 + i) % 168;
+                Assert.Equal(expected[h], oh.IsOpen(MondayMidnight.AddHours(h)));
+            }
+        });
+    }
+
+    [Fact]
     public void TestRunBenchmarkSuite()
     {
         using var sw = new StringWriter();

@@ -139,12 +139,20 @@ public static class OpenHoursBenchmarks
         public void Run(int i) => _ = OpenHours.DecodeJson(_json);
     }
 
-    private readonly struct StressOp(string[] pool) : IBenchOp
+    private readonly struct StressOp(string[] pool, DateTime at, long[] sink) : IBenchOp
     {
         private readonly string[] _pool = pool;
+        private readonly DateTime _at = at;
+        private readonly long[] _sink = sink;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void Run(int i) => _ = OpenHours.ParseUncached(_pool[i]);
+        public void Run(int i)
+        {
+            if (OpenHours.ParseUncached(_pool[i]).IsOpen(_at))
+            {
+                _sink[0]++;
+            }
+        }
     }
 
     private static (double ms, long alloc, long total) Measure<TOp>(int baseCount, TOp op)
@@ -310,8 +318,13 @@ public static class OpenHoursBenchmarks
             int mEnd = (i / 3600) % 60;
             stressPool[i] = $"Mo-Fr {hStart:00}:{mStart:00}-{hEnd:00}:{mEnd:00}";
         }
+        var stressSink = new long[1];
         var (ms10, alloc10, total10) = Measure(5000,
-            new StressOp(stressPool));
+            new StressOp(stressPool, fixedTime, stressSink));
+        if (stressSink[0] == long.MinValue)
+        {
+            writer.WriteLine(stressSink[0]);
+        }
         writer.WriteLine(
             $"10. Stress Test (5,000 unique objects):    {ms10,4:F0} ms ({ms10 * 1000.0 / total10:F3} us/obj, {(double)alloc10 / total10:F1} B/obj)"
         );
