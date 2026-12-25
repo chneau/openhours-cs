@@ -1423,88 +1423,99 @@ public sealed class OpenHours
         long ticks = from.Ticks;
         var (t, totalMinutes) = GetWeekMinute(ticks);
         uint e = Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(tbl), t);
-        if ((e & TblOpenBit) != 0)
+        int gap = (int)(e & TblMinMask);
+        if (gap == 0)
         {
             return TimeSpan.Zero;
         }
-        return new TimeSpan((totalMinutes + (e & TblMinMask)) * TimeSpan.TicksPerMinute - ticks);
+        return new TimeSpan((totalMinutes + gap) * TimeSpan.TicksPerMinute - ticks);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public TimeSpan? GetTimeToOpenForDuration(DateTime from, TimeSpan duration)
     {
-        long waitTicks = GetWaitTicksForDuration(from, duration);
+        long waitTicks = GetWaitTicksForDuration(from.Ticks, duration.Ticks);
         return waitTicks < 0 ? null : new TimeSpan(waitTicks);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public DateTime? When(DateTime from, TimeSpan duration)
     {
-        long waitTicks = GetWaitTicksForDuration(from, duration);
-        if (waitTicks < 0) return null;
-        return from.AddTicks(waitTicks);
+        long ticks = from.Ticks;
+        long waitTicks = GetWaitTicksForDuration(ticks, duration.Ticks);
+        // One unsigned compare catches both waitTicks < 0 (no qualifying block)
+        // and ticks + waitTicks overflowing DateTime.MaxValue.
+        if ((ulong)waitTicks > (ulong)(DateTime.MaxValue.Ticks - ticks))
+        {
+            if (waitTicks < 0) return null;
+            // Preserve the exact ArgumentOutOfRangeException from AddTicks.
+            return from.AddTicks(waitTicks);
+        }
+        // AddTicks preserves the two Kind bits stored in the top of _dateData;
+        // reuse the already-masked ticks instead of re-reading from.Ticks.
+        ulong raw = Unsafe.As<DateTime, ulong>(ref from);
+        return Unsafe.BitCast<ulong, DateTime>((raw & 0xC000000000000000UL) | (ulong)(ticks + waitTicks));
     }
 
     // Searches the per-minute transition table for the first open block long
-    // enough to hold the requested duration. Each iteration jumps directly to
-    // the next open block via two table loads (current block length + following
-    // gap), so the cost is O(number of too-short blocks) instead of scanning
-    // the whole window array twice. Returns -1 when no block qualifies and 0
-    // when "from" is already inside a long-enough block.
+    // enough to hold the requested duration. Every entry packs the gap to the
+    // next open block (low 14 bits, 0 for an open minute) and that block's
+    // length (bits 14+; for an open minute, the remaining minutes in the
+    // current block). That unifies open and closed minutes into one loop:
+    // open minutes with too little remaining time simply fall through and jump
+    // to the close boundary, while closed minutes jump straight to the next
+    // block. Returns -1 when no block qualifies and 0 when "from" is already
+    // inside a long-enough block.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private long GetWaitTicksForDuration(DateTime from, TimeSpan duration)
+    private long GetWaitTicksForDuration(long ticks, long durTicks)
     {
-        long durTicks = duration.Ticks;
-        if (_kind != 2)
+        // _tbl is only ever built for kind 2 (normal) schedules, so a non-null
+        // table lets the hot path skip the kind dispatch entirely.
+        var tbl = Volatile.Read(ref _tbl);
+        if (tbl is null)
         {
-            return _kind == 0 || durTicks > (long)MinutesPerWeek * TimeSpan.TicksPerMinute ? -1 : 0;
+            if (_kind == 0) return -1;
+            if (_kind == 1) return durTicks > (long)MinutesPerWeek * TimeSpan.TicksPerMinute ? -1 : 0;
+            if ((ulong)durTicks > (ulong)((long)MinutesPerWeek * TimeSpan.TicksPerMinute))
+            {
+                return durTicks <= 0 ? 0 : -1;
+            }
+            return GetWaitTicksSlow(ticks, durTicks);
         }
         if ((ulong)durTicks > (ulong)((long)MinutesPerWeek * TimeSpan.TicksPerMinute))
         {
             return durTicks <= 0 ? 0 : -1;
         }
-        var tbl = Volatile.Read(ref _tbl);
-        if (tbl is null) return GetWaitTicksSlow(from, duration);
 
-        long ticks = from.Ticks;
         var (t, totalMinutes) = GetWeekMinute(ticks);
-        long subMinuteTicks = ticks - totalMinutes * TimeSpan.TicksPerMinute;
         ref uint table = ref MemoryMarshal.GetArrayDataReference(tbl);
         uint e = Unsafe.Add(ref table, t);
         int delta = 0;
-        if ((e & TblOpenBit) != 0)
-        {
-            int remMin = (int)(e & TblMinMask);
-            if ((long)remMin * TimeSpan.TicksPerMinute - subMinuteTicks >= durTicks) return 0;
-
-            delta = remMin;
-            int closedAt = t + remMin;
-            if (closedAt >= MinutesPerWeek) closedAt -= MinutesPerWeek;
-            t = closedAt;
-            e = Unsafe.Add(ref table, t);
-        }
-
-        // Each closed-minute entry packs the gap to the next open block (low
-        // 14 bits) and that block's length (bits 14+), so a single load per
-        // block both reaches and measures it.
         while (true)
         {
             int gap = (int)(e & TblMinMask);
             int runLen = (int)(e >> TblRunShift);
             delta += gap;
-            if (delta > MinutesPerWeek) return -1;
             if ((long)runLen * TimeSpan.TicksPerMinute >= durTicks)
             {
-                return (long)delta * TimeSpan.TicksPerMinute - subMinuteTicks;
+                if (gap != 0)
+                {
+                    return (totalMinutes + delta) * TimeSpan.TicksPerMinute - ticks;
+                }
+                // Open minute: runLen is the remaining time in the current
+                // block, so the exact sub-minute check decides whether it fits.
+                if ((totalMinutes + runLen) * TimeSpan.TicksPerMinute >= ticks + durTicks)
+                {
+                    return 0;
+                }
             }
 
             delta += runLen;
+            // The gap+runLen segments partition the week, so a partial sum can
+            // only exceed 10080 once every block has been rejected.
             if (delta > MinutesPerWeek) return -1;
-            int next = t + gap;
-            if (next >= MinutesPerWeek) next -= MinutesPerWeek;
-            next += runLen;
-            if (next >= MinutesPerWeek) next -= MinutesPerWeek;
-            t = next;
+            t += gap + runLen;
+            if (t >= MinutesPerWeek) t -= MinutesPerWeek;
             e = Unsafe.Add(ref table, t);
         }
     }
@@ -1523,8 +1534,10 @@ public sealed class OpenHours
         long ticks = dt.Ticks;
         var (t, totalMinutes) = GetWeekMinute(ticks);
         uint e = Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(tbl), t);
-        bool open = (e & TblOpenBit) != 0;
-        return (open, new TimeSpan((totalMinutes + (e & TblMinMask)) * TimeSpan.TicksPerMinute - ticks));
+        int gap = (int)(e & TblMinMask);
+        bool open = gap == 0;
+        int dist = open ? (int)(e >> TblRunShift) : gap;
+        return (open, new TimeSpan((totalMinutes + dist) * TimeSpan.TicksPerMinute - ticks));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1541,28 +1554,29 @@ public sealed class OpenHours
         long ticks = dt.Ticks;
         var (t, totalMinutes) = GetWeekMinute(ticks);
         uint e = Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(tbl), t);
-        bool open = (e & TblOpenBit) != 0;
-        long durTicks = (totalMinutes + (e & TblMinMask)) * TimeSpan.TicksPerMinute - ticks;
+        int gap = (int)(e & TblMinMask);
+        bool open = gap == 0;
+        int dist = open ? (int)(e >> TblRunShift) : gap;
+        long durTicks = (totalMinutes + dist) * TimeSpan.TicksPerMinute - ticks;
         return (open, dt.AddTicks(durTicks));
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private long GetWaitTicksSlow(DateTime from, TimeSpan duration)
+    private long GetWaitTicksSlow(long ticks, long durTicks)
     {
         BuildTbl();
-        return GetWaitTicksForDuration(from, duration);
+        return GetWaitTicksForDuration(ticks, durTicks);
     }
 
     // Lazily built per-minute transition table, published with Volatile.Write.
-    // Open minutes: TblOpenBit | minutes-to-close. Closed minutes: gap-to-next-
-    // open (low 14 bits) | next-open-block-length << 14. Both values are at
-    // most 10080 < 2^14, so one 32-bit load answers the open flag / distance
-    // for point queries (steps 3/6/7) and, for duration queries (steps 4/5),
-    // both the jump to the next open block and that block's length — halving
-    // the table loads per block. The Volatile fence removes the weak-memory
-    // publication hazard of the former plain _tbl field on interned,
-    // thread-shared instances.
-    private const uint TblOpenBit = 0x8000_0000;
+    // Every entry packs gap-to-next-open (low 14 bits; 0 marks an open minute)
+    // and the next open block's length << 14 (for an open minute, the remaining
+    // minutes in the current block). Both values are at most 10080 < 2^14, so
+    // one 32-bit load answers the open flag / distance for point queries
+    // (steps 3/6/7) and, for duration queries (steps 4/5), both the jump to the
+    // next open block and that block's length. The Volatile fence removes the
+    // weak-memory publication hazard of the former plain _tbl field on
+    // interned, thread-shared instances.
     private const uint TblMinMask = 0x3FFF;
     private const int TblRunShift = 14;
     private uint[]? _tbl;
@@ -1587,7 +1601,11 @@ public sealed class OpenHours
             {
                 blockEnd = MinutesPerWeek + firstEnd;
             }
-            for (int m = s0; m < e0; m++) tbl[m] = TblOpenBit | (uint)(blockEnd - m);
+            for (int m = s0; m < e0; m++)
+            {
+                // gap = 0 marks an open minute; runLen = minutes to close.
+                tbl[m] = (uint)(blockEnd - m) << TblRunShift;
+            }
         }
         for (int i = 0; i + 1 < n; i++)
         {
@@ -1655,7 +1673,11 @@ public sealed class OpenHours
         // Unsigned division: DateTime.Ticks is always >= 0, so this is exact and
         // lets the JIT use a single multiply-shift rather than sign-corrected ones.
         long totalMinutes = (long)((ulong)ticks / (ulong)TimeSpan.TicksPerMinute);
-        int weekMinute = (int)((ulong)totalMinutes % (ulong)MinutesPerWeek);
+        // totalMinutes <= DateTime.MaxValue.Ticks / TicksPerMinute < 2^33, so
+        // (totalMinutes >> 5) fits in 32 bits and the modulo by 10080 = 32*315
+        // can use 32-bit magic-multiply arithmetic instead of a 64-bit mulx.
+        uint q32 = (uint)(totalMinutes >> 5);
+        int weekMinute = (int)((uint)totalMinutes - (q32 / 315u) * 10080u);
         return (weekMinute, totalMinutes);
     }
 
