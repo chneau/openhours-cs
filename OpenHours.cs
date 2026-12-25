@@ -323,10 +323,10 @@ public sealed class OpenHours
             }
             if (i < len)
             {
-                // Overlapping final 16-byte chunk covers the remaining 1..31
-                // bytes without reading past the end of either buffer.
-                int tail = len - 16;
-                return (Vector128.LoadUnsafe(ref ar, (nuint)tail) ^ Vector128.LoadUnsafe(ref br, (nuint)tail)) == Vector128<byte>.Zero;
+                // Overlapping final 32-byte chunk covers every remaining byte
+                // (33..63 total length) without skipping the middle.
+                int tail = len - 32;
+                return (Vector256.LoadUnsafe(ref ar, (nuint)tail) ^ Vector256.LoadUnsafe(ref br, (nuint)tail)) == Vector256<byte>.Zero;
             }
             return true;
         }
@@ -1333,8 +1333,7 @@ public sealed class OpenHours
         var bm = Volatile.Read(ref _bitmask);
         if (bm is not null)
         {
-            ulong totalMinutes = (ulong)dateTime.Ticks / (ulong)TimeSpan.TicksPerMinute;
-            int weekMinute = (int)(totalMinutes % (ulong)MinutesPerWeek);
+            var (weekMinute, _) = GetWeekMinute(dateTime.Ticks);
             return (Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(bm), weekMinute >> 6) & (1UL << (weekMinute & 63))) != 0;
         }
         if (_simpleSpec != 0) return IsOpenSimple(dateTime, _simpleSpec);
@@ -1348,8 +1347,7 @@ public sealed class OpenHours
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsOpenSimple(DateTime dateTime, uint spec)
     {
-        ulong totalMinutes = (ulong)dateTime.Ticks / (ulong)TimeSpan.TicksPerMinute;
-        int weekMinute = (int)(totalMinutes % (ulong)MinutesPerWeek);
+        var (weekMinute, _) = GetWeekMinute(dateTime.Ticks);
         int day = weekMinute / 1440;
         int minute = weekMinute - day * 1440;
         int dayMask = (int)(spec & 0x7F);

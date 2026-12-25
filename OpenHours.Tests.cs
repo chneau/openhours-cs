@@ -318,6 +318,32 @@ public class OpenHoursTests
     }
 
     [Fact]
+    public void TestDecodeJsonMemoVectorMiddleBytes()
+    {
+        // Payloads 49..63 bytes long used to skip bytes 32..len-17 when the
+        // overlapping tail compared only the final 16 bytes.
+        for (int len = 49; len <= 63; len++)
+        {
+            char[] a = new string(';', len - 2).ToCharArray();
+            char[] b = (char[])a.Clone();
+            a[40] = 'A';
+            b[40] = 'B';
+            string sa = new string(a);
+            string sb = new string(b);
+            byte[] ja = System.Text.Encoding.UTF8.GetBytes($"\"{sa}\"");
+            byte[] jb = System.Text.Encoding.UTF8.GetBytes($"\"{sb}\"");
+
+            var oa = OpenHours.DecodeJson(ja);
+            Assert.NotNull(oa);
+            Assert.Equal(sa, oa.Raw);
+            var ob = OpenHours.DecodeJson(jb);
+            Assert.NotNull(ob);
+            Assert.Equal(sb, ob.Raw);
+            Assert.NotSame(oa, ob);
+        }
+    }
+
+    [Fact]
     public void TestParseReturnsCanonicalInstanceForEqualContent()
     {
         var exprs = new string[300];
