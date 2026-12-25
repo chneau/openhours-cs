@@ -41,7 +41,11 @@ public sealed class OpenHours
     // Windows packed as (start | end << 16); week-minute bounds are 0..10080,
     // so a uint per window halves the backing allocation vs TimeWindow (two
     // ints). The public Windows property unpacks a fresh TimeWindow[] clone.
-    private readonly uint[] _windows;
+    // May be null for simple schedules whose windows are described by
+    // _simpleSpec; materialised lazily on the first query/property access.
+    // Published with release/acquire semantics; concurrent builders produce
+    // identical immutable arrays, so whichever store wins is correct.
+    private uint[]? _windows;
     // Week bitmask, built lazily from `_windows` on the first IsOpen call.
     // Kept out of the object body so schedules that are only parsed (e.g. the
     // uncached stress workload) never allocate or zero the 1264-byte mask.
@@ -52,6 +56,12 @@ public sealed class OpenHours
     // Caching this classification avoids reloading the windows array and its
     // length (plus two window bounds) on every query.
     private readonly byte _kind;
+    // Packed descriptor for the TryParseSimple grammar: dayMask (bits 0..6),
+    // start minute (bits 7..17), end minute (bits 18..28). Non-zero exactly
+    // when the schedule came from TryParseSimple, in which case _windows stays
+    // null until lazily materialised. Keeping this inline avoids allocating a
+    // windows array for parse-only schedules (e.g. the stress workload).
+    private readonly uint _simpleSpec;
 
     public string Raw => _expression;
 
@@ -59,10 +69,11 @@ public sealed class OpenHours
     {
         get
         {
-            var result = new TimeWindow[_windows.Length];
+            var windows = EnsureWindows();
+            var result = new TimeWindow[windows.Length];
             for (int i = 0; i < result.Length; i++)
             {
-                result[i] = Unpack(_windows[i]);
+                result[i] = Unpack(windows[i]);
             }
             return result;
         }
@@ -80,6 +91,16 @@ public sealed class OpenHours
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static TimeWindow Unpack(uint window) => new(StartOf(window), EndOf(window));
 
+    private const int SimpleStartShift = 7;
+    private const int SimpleEndShift = 18;
+    private const int SimpleMinuteMask = 0x7FF;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint PackSimple(int dayMask, int start, int end) =>
+        (uint)dayMask | ((uint)start << SimpleStartShift) | ((uint)end << SimpleEndShift);
+
+    private const char DigitZero = '0';
+
     private OpenHours(string expression, uint[] windows, ulong[]? bitmask)
     {
         _expression = expression;
@@ -88,6 +109,107 @@ public sealed class OpenHours
         _kind = windows.Length == 0 ? (byte)0
             : (windows.Length == 1 && StartOf(windows[0]) == 0 && EndOf(windows[0]) == MinutesPerWeek) ? (byte)1
             : (byte)2;
+        _simpleSpec = 0;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private OpenHours(string expression, uint simpleSpec, byte kind)
+    {
+        _expression = expression;
+        _windows = null;
+        _bitmask = null;
+        _simpleSpec = simpleSpec;
+        _kind = kind;
+    }
+
+    // Most expressions have no surrounding whitespace; checking the two end
+    // code units avoids the (non-inlined) string.Trim() call in that case.
+    // Every char in '!'..'~' is non-whitespace under Char.IsWhiteSpace.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static string FastTrim(string s)
+    {
+        int len = s.Length;
+        if (len != 0 && (uint)(s[0] - 0x21) < 0x5E && (uint)(s[len - 1] - 0x21) < 0x5E)
+        {
+            return s;
+        }
+        return s.Trim();
+    }
+
+    // Lazily materialises the packed window array for simple schedules. Simple
+    // schedules are fully described by _simpleSpec, so parsing them allocates
+    // no array at all; the (idempotent, immutable) array is built on the first
+    // query or Windows access and published with release semantics.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private uint[] EnsureWindows()
+    {
+        var cached = Volatile.Read(ref _windows);
+        if (cached is not null) return cached;
+        return MaterializeWindows();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private uint[] MaterializeWindows()
+    {
+        var cached = Volatile.Read(ref _windows);
+        if (cached is not null) return cached;
+
+        uint spec = _simpleSpec;
+        int dayMask = (int)(spec & 0x7F);
+        int s = (int)((spec >> SimpleStartShift) & SimpleMinuteMask);
+        int e = (int)((spec >> SimpleEndShift) & SimpleMinuteMask);
+
+        uint[] windows;
+        if (s != 0 || e != 1440)
+        {
+            // Non-full-day: day order is already sorted and disjoint.
+            int count = BitOperations.PopCount((uint)dayMask);
+            windows = new uint[count];
+            int w = 0;
+            for (int day = 0; day < 7; day++)
+            {
+                if ((dayMask & (1 << day)) == 0) continue;
+                int baseMin = day * 1440;
+                windows[w++] = Pack(baseMin + s, baseMin + e);
+            }
+        }
+        else
+        {
+            // Full-day: merge runs of adjacent days into single windows.
+            Span<uint> tmp = stackalloc uint[7];
+            int n = 0;
+            for (int day = 0; day < 7; day++)
+            {
+                if ((dayMask & (1 << day)) == 0) continue;
+                int baseMin = day * 1440;
+                tmp[n++] = Pack(baseMin, baseMin + 1440);
+            }
+            int write = 1;
+            for (int i = 1; i < n; i++)
+            {
+                int ws = StartOf(tmp[write - 1]);
+                int we = EndOf(tmp[write - 1]);
+                if (StartOf(tmp[i]) <= we)
+                {
+                    int ie = EndOf(tmp[i]);
+                    if (ie > we)
+                    {
+                        tmp[write - 1] = Pack(ws, ie);
+                    }
+                }
+                else
+                {
+                    tmp[write++] = tmp[i];
+                }
+            }
+            windows = new uint[write];
+            for (int i = 0; i < write; i++)
+            {
+                windows[i] = tmp[i];
+            }
+        }
+        Volatile.Write(ref _windows, windows);
+        return windows;
     }
 
     // The string-keyed parse memo. Bundling the key and value into one
@@ -310,7 +432,7 @@ public sealed class OpenHours
         {
             return _empty;
         }
-        var trimmed = expression.Trim();
+        var trimmed = FastTrim(expression);
         if (trimmed.Length == 0)
         {
             return _empty;
@@ -319,7 +441,12 @@ public sealed class OpenHours
         {
             return _alwaysOpen;
         }
-        return ParseUncached(expression, trimmed);
+        var simple = TryParseSimple(trimmed, expression);
+        if (simple is not null)
+        {
+            return simple;
+        }
+        return ParseUncachedGeneral(expression, trimmed);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -352,7 +479,7 @@ public sealed class OpenHours
             return cached;
         }
 
-        var trimmed = expression.Trim();
+        var trimmed = FastTrim(expression);
         if (trimmed.Length == 0)
         {
             return _empty;
@@ -440,7 +567,7 @@ public sealed class OpenHours
         }
 
         string rawString = expressionSpan.ToString();
-        var result = ParseUncached(rawString, rawString.Trim());
+        var result = ParseUncached(rawString, FastTrim(rawString));
         // Publish under _poolLock and re-check: if another thread interned the
         // same expression concurrently, return the canonical instance rather
         // than our own (a TryAdd outside the lock can lose the race and leak a
@@ -534,100 +661,82 @@ public sealed class OpenHours
     // exclusions, full day names and alternative spacing) falls back to the
     // general parser below, so semantics are identical.
     [SkipLocalsInit]
-    private static bool TryParseSimple(ReadOnlySpan<char> trimmed, string rawExpression, out OpenHours result)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static OpenHours? TryParseSimple(ReadOnlySpan<char> trimmed, string rawExpression)
     {
-        result = null!;
-        if (trimmed.Length < 14) return false;
+        // The time part is exactly 11 chars ("HH:MM-HH:MM"), so the total
+        // length determines the single space position: 2 -> 14, 5 -> 17.
+        int len = trimmed.Length;
+        int space;
+        if (len == 14) space = 2;
+        else if (len == 17) space = 5;
+        else return null;
 
-        int space = trimmed.IndexOf(' ');
-        if (space != 2 && space != 5) return false;
-
-        var dayPart = trimmed[..space];
-        var timePart = trimmed[(space + 1)..];
-        if (timePart.Length != 11 || timePart[2] != ':' || timePart[5] != '-' || timePart[8] != ':')
+        ref char p = ref MemoryMarshal.GetReference(trimmed);
+        int timeStart = space + 1;
+        if (Unsafe.Add(ref p, space) != ' ' ||
+            Unsafe.Add(ref p, timeStart + 2) != ':' ||
+            Unsafe.Add(ref p, timeStart + 5) != '-' ||
+            Unsafe.Add(ref p, timeStart + 8) != ':')
         {
-            return false;
+            return null;
         }
 
         int dayMask;
         if (space == 2)
         {
-            int d = FastDay(dayPart[0], dayPart[1]);
-            if (d < 0) return false;
+            int d = FastDay(Unsafe.Add(ref p, 0), Unsafe.Add(ref p, 1));
+            if (d < 0) return null;
             dayMask = 1 << d;
         }
         else
         {
-            if (dayPart[2] != '-') return false;
-            int d0 = FastDay(dayPart[0], dayPart[1]);
-            int d1 = FastDay(dayPart[3], dayPart[4]);
-            if (d0 < 0 || d1 < 0) return false;
-            int mask = 0;
-            int curr = d0;
-            while (true)
-            {
-                mask |= 1 << curr;
-                if (curr == d1) break;
-                curr = (curr + 1) % 7;
-            }
-            dayMask = mask;
+            if (Unsafe.Add(ref p, 2) != '-') return null;
+            int d0 = FastDay(Unsafe.Add(ref p, 0), Unsafe.Add(ref p, 1));
+            int d1 = FastDay(Unsafe.Add(ref p, 3), Unsafe.Add(ref p, 4));
+            if (d0 < 0 || d1 < 0) return null;
+            int span = d1 - d0;
+            if (span < 0) span += 7;
+            int mask = ((1 << (span + 1)) - 1) << d0;
+            dayMask = (mask | (mask >> 7)) & 0x7F;
         }
 
-        if (!TryParseHHMM(timePart[..5], out int s)) return false;
-        if (!TryParseHHMMEnd(timePart[6..], out int e)) return false;
-        if (s >= e) return false; // overnight / all-day / zero-length: general path
+        // Parse start HH:MM.
+        uint h0 = (uint)(Unsafe.Add(ref p, timeStart) - DigitZero);
+        uint h1 = (uint)(Unsafe.Add(ref p, timeStart + 1) - DigitZero);
+        uint m0 = (uint)(Unsafe.Add(ref p, timeStart + 3) - DigitZero);
+        uint m1 = (uint)(Unsafe.Add(ref p, timeStart + 4) - DigitZero);
+        if (h0 > 9 || h1 > 9 || m0 > 9 || m1 > 9) return null;
+        int sh = (int)(h0 * 10 + h1);
+        int sm = (int)(m0 * 10 + m1);
+        if (sh >= 24 || sm >= 60) return null;
+        int s = sh * 60 + sm;
 
-        // Adjacent days can only merge into one window when both edges touch
-        // midnight (s == 0 && e == 1440); otherwise the day-ordered list is
-        // already sorted and disjoint, so fill the exact-size array directly.
-        if (s != 0 || e != 1440)
+        // Parse end HH:MM, allowing 24:00.
+        h0 = (uint)(Unsafe.Add(ref p, timeStart + 6) - DigitZero);
+        h1 = (uint)(Unsafe.Add(ref p, timeStart + 7) - DigitZero);
+        m0 = (uint)(Unsafe.Add(ref p, timeStart + 9) - DigitZero);
+        m1 = (uint)(Unsafe.Add(ref p, timeStart + 10) - DigitZero);
+        if (h0 > 9 || h1 > 9 || m0 > 9 || m1 > 9) return null;
+        int eh = (int)(h0 * 10 + h1);
+        int em = (int)(m0 * 10 + m1);
+        int e;
+        if (eh == 24 && em == 0)
         {
-            int count = BitOperations.PopCount((uint)dayMask);
-            var windows = new uint[count];
-            int w = 0;
-            for (int day = 0; day < 7; day++)
-            {
-                if ((dayMask & (1 << day)) == 0) continue;
-                int baseMin = day * 1440;
-                windows[w++] = Pack(baseMin + s, baseMin + e);
-            }
-            result = new OpenHours(rawExpression, windows, null);
-            return true;
+            e = 1440;
         }
-
-        Span<TimeWindow> tmp = stackalloc TimeWindow[7];
-        int n = 0;
-        for (int day = 0; day < 7; day++)
+        else
         {
-            if ((dayMask & (1 << day)) == 0) continue;
-            int baseMin = day * 1440;
-            tmp[n++] = new TimeWindow(baseMin + s, baseMin + e);
+            if (eh >= 24 || em >= 60) return null;
+            e = eh * 60 + em;
         }
+        if (s >= e) return null; // overnight / all-day / zero-length: general path
 
-        // Same linear merge as MergeInPlace: day order is already sorted.
-        int write = 1;
-        for (int i = 1; i < n; i++)
-        {
-            if (tmp[i].Start <= tmp[write - 1].End)
-            {
-                if (tmp[i].End > tmp[write - 1].End)
-                {
-                    tmp[write - 1] = new TimeWindow(tmp[write - 1].Start, tmp[i].End);
-                }
-            }
-            else
-            {
-                tmp[write++] = tmp[i];
-            }
-        }
-
-        var merged = new uint[write];
-        for (int i = 0; i < write; i++)
-        {
-            merged[i] = Pack(tmp[i].Start, tmp[i].End);
-        }
-        result = new OpenHours(rawExpression, merged, null);
-        return true;
+        // Keep only the compact descriptor: simple schedules are fully
+        // determined by (dayMask, s, e), so no windows array is allocated until
+        // a query actually needs it (see EnsureWindows).
+        byte kind = (dayMask == 0x7F && s == 0 && e == 1440) ? (byte)1 : (byte)2;
+        return new OpenHours(rawExpression, PackSimple(dayMask, s, e), kind);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -648,36 +757,6 @@ public sealed class OpenHours
         };
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool TryParseHHMM(ReadOnlySpan<char> s, out int minutes)
-    {
-        uint h0 = (uint)(s[0] - '0');
-        uint h1 = (uint)(s[1] - '0');
-        uint m0 = (uint)(s[3] - '0');
-        uint m1 = (uint)(s[4] - '0');
-        if ((h0 | h1 | m0 | m1) > 9) { minutes = 0; return false; }
-        int h = (int)(h0 * 10 + h1);
-        int m = (int)(m0 * 10 + m1);
-        if (h >= 24 || m >= 60) { minutes = 0; return false; }
-        minutes = h * 60 + m;
-        return true;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool TryParseHHMMEnd(ReadOnlySpan<char> s, out int minutes)
-    {
-        uint h0 = (uint)(s[0] - '0');
-        uint h1 = (uint)(s[1] - '0');
-        uint m0 = (uint)(s[3] - '0');
-        uint m1 = (uint)(s[4] - '0');
-        if ((h0 | h1 | m0 | m1) > 9) { minutes = 0; return false; }
-        int h = (int)(h0 * 10 + h1);
-        int m = (int)(m0 * 10 + m1);
-        if (h == 24 && m == 0) { minutes = 1440; return true; }
-        if (h >= 24 || m >= 60) { minutes = 0; return false; }
-        minutes = h * 60 + m;
-        return true;
-    }
 
     // [SkipLocalsInit] is sound here: every stackalloc slot in this method and
     // the callees it feeds (Bake/SubtractInPlace write each entry before it is
@@ -685,11 +764,17 @@ public sealed class OpenHours
     [SkipLocalsInit]
     private static OpenHours ParseUncached(string rawExpression, string trimmed)
     {
-        if (TryParseSimple(trimmed, rawExpression, out var simple))
+        var simple = TryParseSimple(trimmed, rawExpression);
+        if (simple is not null)
         {
             return simple;
         }
+        return ParseUncachedGeneral(rawExpression, trimmed);
+    }
 
+    [SkipLocalsInit]
+    private static OpenHours ParseUncachedGeneral(string rawExpression, string trimmed)
+    {
         Span<OpeningRule> rules = stackalloc OpeningRule[8];
         int ruleCount = 0;
 
@@ -1020,7 +1105,7 @@ public sealed class OpenHours
             uint h1 = (uint)(s[1] - '0');
             uint m0 = (uint)(s[3] - '0');
             uint m1 = (uint)(s[4] - '0');
-            if ((h0 | h1 | m0 | m1) < 10)
+            if (h0 <= 9 && h1 <= 9 && m0 <= 9 && m1 <= 9)
             {
                 int h = (int)(h0 * 10 + h1);
                 int m = (int)(m0 * 10 + m1);
@@ -1040,7 +1125,7 @@ public sealed class OpenHours
             uint h0 = (uint)(s[0] - '0');
             uint m0 = (uint)(s[2] - '0');
             uint m1 = (uint)(s[3] - '0');
-            if ((h0 | m0 | m1) < 10)
+            if (h0 <= 9 && m0 <= 9 && m1 <= 9)
             {
                 int m = (int)(m0 * 10 + m1);
                 if ((uint)m < 60)
@@ -1243,10 +1328,17 @@ public sealed class OpenHours
     public bool IsOpen(DateTime dateTime)
     {
         var bm = Volatile.Read(ref _bitmask);
-        if (bm is null) bm = BuildMask();
+        if (bm is null) return IsOpenSlow(dateTime);
         ulong totalMinutes = (ulong)dateTime.Ticks / (ulong)TimeSpan.TicksPerMinute;
         int weekMinute = (int)(totalMinutes % (ulong)MinutesPerWeek);
         return (Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(bm), weekMinute >> 6) & (1UL << (weekMinute & 63))) != 0;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool IsOpenSlow(DateTime dateTime)
+    {
+        BuildMask();
+        return IsOpen(dateTime);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -1256,7 +1348,7 @@ public sealed class OpenHours
         if (cached is not null) return cached;
 
         var bm = new ulong[BitmaskWords];
-        BakeBitmask(_windows, bm);
+        BakeBitmask(EnsureWindows(), bm);
         Volatile.Write(ref _bitmask, bm);
         return bm;
     }
@@ -1271,14 +1363,15 @@ public sealed class OpenHours
 
         long ticks = dt.Ticks;
         var (min, totalMinutes) = GetWeekMinute(ticks);
-        int n = _windows.Length;
-        int idx = FindFirstWindowStartingAtOrAfter(min);
+        var windows = EnsureWindows();
+        int n = windows.Length;
+        int idx = FindFirstWindowStartingAtOrAfter(windows, min);
         if (idx >= n)
         {
             return null;
         }
 
-        uint window = _windows[idx];
+        uint window = windows[idx];
         int windowStart = StartOf(window);
         int windowEnd = EndOf(window);
         if (windowStart > min)
@@ -1287,9 +1380,9 @@ public sealed class OpenHours
         }
         int diffMin = windowEnd - min;
 
-        if (idx == n - 1 && windowEnd == MinutesPerWeek && StartOf(_windows[0]) == 0)
+        if (idx == n - 1 && windowEnd == MinutesPerWeek && StartOf(windows[0]) == 0)
         {
-            diffMin = (MinutesPerWeek - min) + EndOf(_windows[0]);
+            diffMin = (MinutesPerWeek - min) + EndOf(windows[0]);
         }
 
         return dt.AddTicks((totalMinutes + diffMin) * TimeSpan.TicksPerMinute - ticks);
@@ -1299,15 +1392,24 @@ public sealed class OpenHours
     public TimeSpan? GetTimeToOpen(DateTime from)
     {
         if (_kind != 2) return _kind == 0 ? null : TimeSpan.Zero;
+        var tbl = Volatile.Read(ref _tbl);
+        if (tbl is null) return GetTimeToOpenSlow(from);
 
         long ticks = from.Ticks;
         var (t, totalMinutes) = GetWeekMinute(ticks);
-        uint e = TblRef(EnsureTbl(), t);
+        uint e = Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(tbl), t);
         if ((e & TblOpenBit) != 0)
         {
             return TimeSpan.Zero;
         }
-        return new TimeSpan((totalMinutes + (int)(e & TblMinMask)) * TimeSpan.TicksPerMinute - ticks);
+        return new TimeSpan((totalMinutes + (e & TblMinMask)) * TimeSpan.TicksPerMinute - ticks);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private TimeSpan? GetTimeToOpenSlow(DateTime from)
+    {
+        BuildTbl();
+        return GetTimeToOpen(from);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1339,13 +1441,15 @@ public sealed class OpenHours
         if (durTicks <= 0) return 0;
         if (durTicks > (long)MinutesPerWeek * TimeSpan.TicksPerMinute) return -1;
         if (_kind == 1) return 0;
+        var tbl = Volatile.Read(ref _tbl);
+        if (tbl is null) return GetWaitTicksSlow(from, duration);
 
         long ticks = from.Ticks;
         var (t, totalMinutes) = GetWeekMinute(ticks);
         long subMinuteTicks = ticks - totalMinutes * TimeSpan.TicksPerMinute;
-        ref uint table = ref MemoryMarshal.GetArrayDataReference(EnsureTbl());
+        ref uint table = ref MemoryMarshal.GetArrayDataReference(tbl);
         uint e = Unsafe.Add(ref table, t);
-        int delta;
+        int delta = 0;
         if ((e & TblOpenBit) != 0)
         {
             int remMin = (int)(e & TblMinMask);
@@ -1356,10 +1460,6 @@ public sealed class OpenHours
             if (closedAt >= MinutesPerWeek) closedAt -= MinutesPerWeek;
             t = closedAt;
             e = Unsafe.Add(ref table, t);
-        }
-        else
-        {
-            delta = 0;
         }
 
         // Each closed-minute entry packs the gap to the next open block (low
@@ -1396,12 +1496,21 @@ public sealed class OpenHours
                 ? (false, TimeSpan.Zero)
                 : (true, new TimeSpan((long)MinutesPerWeek * TimeSpan.TicksPerMinute));
         }
+        var tbl = Volatile.Read(ref _tbl);
+        if (tbl is null) return NextDurSlow(dt);
 
         long ticks = dt.Ticks;
         var (t, totalMinutes) = GetWeekMinute(ticks);
-        uint e = TblRef(EnsureTbl(), t);
+        uint e = Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(tbl), t);
         bool open = (e & TblOpenBit) != 0;
-        return (open, new TimeSpan((totalMinutes + (int)(e & TblMinMask)) * TimeSpan.TicksPerMinute - ticks));
+        return (open, new TimeSpan((totalMinutes + (e & TblMinMask)) * TimeSpan.TicksPerMinute - ticks));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private (bool IsOpen, TimeSpan Duration) NextDurSlow(DateTime dt)
+    {
+        BuildTbl();
+        return NextDur(dt);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1413,13 +1522,29 @@ public sealed class OpenHours
                 ? (false, dt)
                 : (true, dt.AddTicks((long)MinutesPerWeek * TimeSpan.TicksPerMinute));
         }
+        var tbl = Volatile.Read(ref _tbl);
+        if (tbl is null) return NextDateSlow(dt);
 
         long ticks = dt.Ticks;
         var (t, totalMinutes) = GetWeekMinute(ticks);
-        uint e = TblRef(EnsureTbl(), t);
+        uint e = Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(tbl), t);
         bool open = (e & TblOpenBit) != 0;
-        long durTicks = (totalMinutes + (int)(e & TblMinMask)) * TimeSpan.TicksPerMinute - ticks;
+        long durTicks = (totalMinutes + (e & TblMinMask)) * TimeSpan.TicksPerMinute - ticks;
         return (open, dt.AddTicks(durTicks));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private (bool IsOpen, DateTime NextDate) NextDateSlow(DateTime dt)
+    {
+        BuildTbl();
+        return NextDate(dt);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private long GetWaitTicksSlow(DateTime from, TimeSpan duration)
+    {
+        BuildTbl();
+        return GetWaitTicksForDuration(from, duration);
     }
 
     // Lazily built per-minute transition table, published with Volatile.Write.
@@ -1436,34 +1561,20 @@ public sealed class OpenHours
     private const int TblRunShift = 14;
     private uint[]? _tbl;
 
-    // Hot accessor kept tiny so the JIT inlines the common "table already
-    // built" case straight into the query methods: one acquire-load plus a
-    // null test, with the (rare, large) construction body pushed out to a
-    // non-inlined builder. Previously every query paid a call to EnsureTbl.
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private uint[] EnsureTbl()
-    {
-        var cached = Volatile.Read(ref _tbl);
-        return cached ?? BuildTbl();
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static ref uint TblRef(uint[] tbl, int minute) =>
-        ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(tbl), minute);
-
     [MethodImpl(MethodImplOptions.NoInlining)]
     private uint[] BuildTbl()
     {
         var cached = Volatile.Read(ref _tbl);
         if (cached is not null) return cached;
 
-        int n = _windows.Length;
-        uint first = _windows[0];
+        var windows = EnsureWindows();
+        int n = windows.Length;
+        uint first = windows[0];
         int firstStart = StartOf(first), firstEnd = EndOf(first);
         var tbl = new uint[MinutesPerWeek];
         for (int i = 0; i < n; i++)
         {
-            uint wi = _windows[i];
+            uint wi = windows[i];
             int s0 = StartOf(wi), e0 = EndOf(wi);
             int blockEnd = e0;
             if (i == n - 1 && e0 == MinutesPerWeek && firstStart == 0)
@@ -1474,9 +1585,9 @@ public sealed class OpenHours
         }
         for (int i = 0; i + 1 < n; i++)
         {
-            int a = EndOf(_windows[i]), b = StartOf(_windows[i + 1]);
+            int a = EndOf(windows[i]), b = StartOf(windows[i + 1]);
             int j = i + 1;
-            uint wj = _windows[j];
+            uint wj = windows[j];
             int js = StartOf(wj);
             int blockEnd = EndOf(wj);
             if (j == n - 1 && blockEnd == MinutesPerWeek && firstStart == 0)
@@ -1487,7 +1598,7 @@ public sealed class OpenHours
             for (int m = a; m < b; m++) tbl[m] = run | (uint)(b - m);
         }
         {
-            int a = EndOf(_windows[n - 1]), b = firstStart;
+            int a = EndOf(windows[n - 1]), b = firstStart;
             uint run0 = (uint)(firstEnd - b) << TblRunShift;
             for (int m = a; m < MinutesPerWeek; m++) tbl[m] = run0 | (uint)((MinutesPerWeek - m) + b);
             for (int m = 0; m < b; m++) tbl[m] = run0 | (uint)(b - m);
@@ -1500,14 +1611,14 @@ public sealed class OpenHours
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private int FindFirstWindowStartingAtOrAfter(int t)
+    private static int FindFirstWindowStartingAtOrAfter(uint[] windows, int t)
     {
-        int n = _windows.Length;
+        int n = windows.Length;
         if (n <= 16)
         {
             for (int i = 0; i < n; i++)
             {
-                if (EndOf(_windows[i]) > t) return i;
+                if (EndOf(windows[i]) > t) return i;
             }
             return n;
         }
@@ -1518,7 +1629,7 @@ public sealed class OpenHours
         while (low <= high)
         {
             int mid = (low + high) >>> 1;
-            if (EndOf(_windows[mid]) > t)
+            if (EndOf(windows[mid]) > t)
             {
                 result = mid;
                 if (mid == 0) break;
