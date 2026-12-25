@@ -1412,9 +1412,13 @@ public sealed class OpenHours
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public TimeSpan? GetTimeToOpen(DateTime from)
     {
-        if (_kind != 2) return _kind == 0 ? null : TimeSpan.Zero;
         var tbl = Volatile.Read(ref _tbl);
-        if (tbl is null) return GetTimeToOpenSlow(from);
+        if (tbl is null)
+        {
+            if (_kind == 0) return null;
+            if (_kind == 1) return TimeSpan.Zero;
+            tbl = BuildTbl();
+        }
 
         long ticks = from.Ticks;
         var (t, totalMinutes) = GetWeekMinute(ticks);
@@ -1424,13 +1428,6 @@ public sealed class OpenHours
             return TimeSpan.Zero;
         }
         return new TimeSpan((totalMinutes + (e & TblMinMask)) * TimeSpan.TicksPerMinute - ticks);
-    }
-
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private TimeSpan? GetTimeToOpenSlow(DateTime from)
-    {
-        BuildTbl();
-        return GetTimeToOpen(from);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1445,7 +1442,7 @@ public sealed class OpenHours
     {
         long waitTicks = GetWaitTicksForDuration(from, duration);
         if (waitTicks < 0) return null;
-        return waitTicks == 0 ? from : from.AddTicks(waitTicks);
+        return from.AddTicks(waitTicks);
     }
 
     // Searches the per-minute transition table for the first open block long
@@ -1457,11 +1454,15 @@ public sealed class OpenHours
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private long GetWaitTicksForDuration(DateTime from, TimeSpan duration)
     {
-        if (_kind == 0) return -1;
         long durTicks = duration.Ticks;
-        if (durTicks <= 0) return 0;
-        if (durTicks > (long)MinutesPerWeek * TimeSpan.TicksPerMinute) return -1;
-        if (_kind == 1) return 0;
+        if (_kind != 2)
+        {
+            return _kind == 0 || durTicks > (long)MinutesPerWeek * TimeSpan.TicksPerMinute ? -1 : 0;
+        }
+        if ((ulong)durTicks > (ulong)((long)MinutesPerWeek * TimeSpan.TicksPerMinute))
+        {
+            return durTicks <= 0 ? 0 : -1;
+        }
         var tbl = Volatile.Read(ref _tbl);
         if (tbl is null) return GetWaitTicksSlow(from, duration);
 
@@ -1511,14 +1512,13 @@ public sealed class OpenHours
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public (bool IsOpen, TimeSpan Duration) NextDur(DateTime dt)
     {
-        if (_kind != 2)
-        {
-            return _kind == 0
-                ? (false, TimeSpan.Zero)
-                : (true, new TimeSpan((long)MinutesPerWeek * TimeSpan.TicksPerMinute));
-        }
         var tbl = Volatile.Read(ref _tbl);
-        if (tbl is null) return NextDurSlow(dt);
+        if (tbl is null)
+        {
+            if (_kind == 0) return (false, TimeSpan.Zero);
+            if (_kind == 1) return (true, new TimeSpan((long)MinutesPerWeek * TimeSpan.TicksPerMinute));
+            tbl = BuildTbl();
+        }
 
         long ticks = dt.Ticks;
         var (t, totalMinutes) = GetWeekMinute(ticks);
@@ -1527,24 +1527,16 @@ public sealed class OpenHours
         return (open, new TimeSpan((totalMinutes + (e & TblMinMask)) * TimeSpan.TicksPerMinute - ticks));
     }
 
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private (bool IsOpen, TimeSpan Duration) NextDurSlow(DateTime dt)
-    {
-        BuildTbl();
-        return NextDur(dt);
-    }
-
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public (bool IsOpen, DateTime NextDate) NextDate(DateTime dt)
     {
-        if (_kind != 2)
-        {
-            return _kind == 0
-                ? (false, dt)
-                : (true, dt.AddTicks((long)MinutesPerWeek * TimeSpan.TicksPerMinute));
-        }
         var tbl = Volatile.Read(ref _tbl);
-        if (tbl is null) return NextDateSlow(dt);
+        if (tbl is null)
+        {
+            if (_kind == 0) return (false, dt);
+            if (_kind == 1) return (true, dt.AddTicks((long)MinutesPerWeek * TimeSpan.TicksPerMinute));
+            tbl = BuildTbl();
+        }
 
         long ticks = dt.Ticks;
         var (t, totalMinutes) = GetWeekMinute(ticks);
@@ -1552,13 +1544,6 @@ public sealed class OpenHours
         bool open = (e & TblOpenBit) != 0;
         long durTicks = (totalMinutes + (e & TblMinMask)) * TimeSpan.TicksPerMinute - ticks;
         return (open, dt.AddTicks(durTicks));
-    }
-
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private (bool IsOpen, DateTime NextDate) NextDateSlow(DateTime dt)
-    {
-        BuildTbl();
-        return NextDate(dt);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
