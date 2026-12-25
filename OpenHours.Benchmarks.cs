@@ -313,7 +313,7 @@ public static class OpenHoursBenchmarks
         var (ms10, alloc10, total10) = Measure(5000,
             new StressOp(stressPool));
         writer.WriteLine(
-            $"10. Stress Test (5,000 unique objects):    {ms10,4:F0} ms ({ms10 / total10:F4} ms/obj, {(double)alloc10 / total10:F1} B/obj)"
+            $"10. Stress Test (5,000 unique objects):    {ms10,4:F0} ms ({ms10 * 1000.0 / total10:F3} us/obj, {(double)alloc10 / total10:F1} B/obj)"
         );
         writer.WriteLine("========================================================");
     }
