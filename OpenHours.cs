@@ -24,6 +24,9 @@ public sealed class OpenHours
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, OpenHours> _internPool = new(System.Environment.ProcessorCount * 4, 256, StringComparer.Ordinal);
     private const int MinutesPerWeek = 10080;
     private const int BitmaskWords = 158;
+    // DateTime.MaxValue.Ticks as a compile-time constant, so the hot overflow
+    // checks do not depend on a static-field read or init guard.
+    private const long MaxTicks = 3155378975999999999L;
 
     private static readonly ulong[] _zeroMask = new ulong[BitmaskWords];
     private static readonly ulong[] _fullMask = CreateFullMask();
@@ -1443,18 +1446,17 @@ public sealed class OpenHours
     {
         long ticks = from.Ticks;
         long waitTicks = GetWaitTicksForDuration(ticks, duration.Ticks);
-        // One unsigned compare catches both waitTicks < 0 (no qualifying block)
-        // and ticks + waitTicks overflowing DateTime.MaxValue.
-        if ((ulong)waitTicks > (ulong)(DateTime.MaxValue.Ticks - ticks))
+        if (waitTicks < 0) return null;
+        long resultTicks = ticks + waitTicks;
+        if ((ulong)resultTicks > (ulong)MaxTicks)
         {
-            if (waitTicks < 0) return null;
             // Preserve the exact ArgumentOutOfRangeException from AddTicks.
             return from.AddTicks(waitTicks);
         }
         // AddTicks preserves the two Kind bits stored in the top of _dateData;
         // reuse the already-masked ticks instead of re-reading from.Ticks.
         ulong raw = Unsafe.As<DateTime, ulong>(ref from);
-        return Unsafe.BitCast<ulong, DateTime>((raw & 0xC000000000000000UL) | (ulong)(ticks + waitTicks));
+        return Unsafe.BitCast<ulong, DateTime>((raw & 0xC000000000000000UL) | (ulong)resultTicks);
     }
 
     // Searches the per-minute transition table for the first open block long
@@ -1557,8 +1559,16 @@ public sealed class OpenHours
         int gap = (int)(e & TblMinMask);
         bool open = gap == 0;
         int dist = open ? (int)(e >> TblRunShift) : gap;
-        long durTicks = (totalMinutes + dist) * TimeSpan.TicksPerMinute - ticks;
-        return (open, dt.AddTicks(durTicks));
+        // Assemble the result directly and validate against MaxTicks instead
+        // of routing through AddTicks; keep its exact throw behaviour for
+        // out-of-range results.
+        long resultTicks = (totalMinutes + dist) * TimeSpan.TicksPerMinute;
+        if ((ulong)resultTicks > (ulong)MaxTicks)
+        {
+            return (open, dt.AddTicks(resultTicks - ticks));
+        }
+        ulong raw = Unsafe.As<DateTime, ulong>(ref dt);
+        return (open, Unsafe.BitCast<ulong, DateTime>((raw & 0xC000000000000000UL) | (ulong)resultTicks));
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
