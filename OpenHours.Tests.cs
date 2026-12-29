@@ -102,6 +102,24 @@ public class OpenHoursTests
     }
 
     [Fact]
+    public void TestZeroWaitResultsAreIndependent()
+    {
+        var now = MondayMidnight.AddHours(10);
+        var always = OpenHours.Parse("24/7");
+        var weekdays = OpenHours.Parse("Mo-Fr 09:00-17:00");
+        var wait = always.GetTimeToOpen(now);
+        var slot = weekdays.GetTimeToOpenForDuration(now, TimeSpan.FromHours(1));
+        Assert.Equal(TimeSpan.Zero, wait);
+        Assert.Equal(TimeSpan.Zero, slot);
+
+        var adjusted = wait!.Value + TimeSpan.FromMinutes(1);
+        Assert.Equal(TimeSpan.FromMinutes(1), adjusted);
+        Assert.Equal(TimeSpan.Zero, slot);
+        Assert.Equal(TimeSpan.Zero, weekdays.GetTimeToOpenForDuration(now, TimeSpan.FromHours(1)));
+        Assert.Equal(TimeSpan.Zero, always.GetTimeToOpen(now));
+    }
+
+    [Fact]
     public void TestTimeToOpenForDuration()
     {
         var oh = OpenHours.Parse("10:00-12:00");
