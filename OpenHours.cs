@@ -1475,7 +1475,7 @@ public sealed class OpenHours
         if (tbl is null)
         {
             if (_kind == 0) return -1;
-            if (_kind == 1) return durTicks > (long)MinutesPerWeek * TimeSpan.TicksPerMinute ? -1 : 0;
+            if (_kind == 1) return 0;
             if ((ulong)durTicks > (ulong)((long)MinutesPerWeek * TimeSpan.TicksPerMinute))
             {
                 return durTicks <= 0 ? 0 : -1;

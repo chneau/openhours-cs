@@ -131,6 +131,23 @@ public class OpenHoursTests
     }
 
     [Fact]
+    public void TestAlwaysOpenDurationBeyondOneWeek()
+    {
+        var now = MondayMidnight.AddHours(10);
+        var always = OpenHours.Parse("24/7");
+        var durations = new[] { TimeSpan.FromHours(168), TimeSpan.FromHours(169), TimeSpan.FromDays(8) };
+        foreach (var duration in durations)
+        {
+            Assert.Equal(TimeSpan.Zero, always.GetTimeToOpenForDuration(now, duration));
+            Assert.Equal(now, always.When(now, duration));
+        }
+        Assert.Equal(TimeSpan.Zero, OpenHours.Parse("Mo-Su 00:00-24:00").GetTimeToOpenForDuration(now, TimeSpan.FromHours(169)));
+        Assert.Null(OpenHours.Parse("Mo-Fr 09:00-17:00").GetTimeToOpenForDuration(now, TimeSpan.FromHours(169)));
+        Assert.Null(OpenHours.Parse("").GetTimeToOpenForDuration(now, TimeSpan.FromHours(169)));
+        Assert.Null(OpenHours.Parse("24/7 closed").GetTimeToOpenForDuration(now, TimeSpan.FromHours(169)));
+    }
+
+    [Fact]
     public void TestWhen()
     {
         var oh = OpenHours.Parse("Mo 10:00-15:00");
