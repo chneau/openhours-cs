@@ -245,10 +245,26 @@ public sealed class OpenHours
     private const int FastMapWays = 2;
     private const int FastMapSize = FastMapSets * FastMapWays;
 
-    private sealed class JsonSnapshot(byte[] bytes, OpenHours val)
+    private sealed class JsonSnapshot
     {
-        public readonly byte[] Bytes = bytes;
-        public readonly OpenHours Val = val;
+        public readonly int Len;
+        public readonly Vector256<byte> First32;
+        public readonly Vector256<byte> Last32;
+        public readonly byte[] Bytes;
+        public readonly OpenHours Val;
+
+        public JsonSnapshot(byte[] bytes, OpenHours val)
+        {
+            Bytes = bytes;
+            Val = val;
+            Len = bytes.Length;
+            if (Len >= 32)
+            {
+                ref byte p = ref MemoryMarshal.GetArrayDataReference(bytes);
+                First32 = Vector256.LoadUnsafe(ref p);
+                Last32 = Vector256.LoadUnsafe(ref p, (nuint)(Len - 32));
+            }
+        }
     }
 
     private static FastSnapshot? _fastEntry;
@@ -596,9 +612,21 @@ public sealed class OpenHours
         // Fast path: exact match against the last decoded payload (quotes
         // included), so a hit needs no quote checks, slicing or length test.
         var memo = Volatile.Read(ref _fastJsonMemo);
-        if (memo is not null && BytesEqual(utf8Json, memo.Bytes))
+        if (memo is not null && utf8Json.Length == memo.Len)
         {
-            return memo.Val;
+            if (Vector256.IsHardwareAccelerated && (uint)(memo.Len - 32) <= 32)
+            {
+                ref byte p = ref MemoryMarshal.GetReference(utf8Json);
+                if ((Vector256.LoadUnsafe(ref p) ^ memo.First32) == Vector256<byte>.Zero &&
+                    (Vector256.LoadUnsafe(ref p, (nuint)(memo.Len - 32)) ^ memo.Last32) == Vector256<byte>.Zero)
+                {
+                    return memo.Val;
+                }
+            }
+            else if (BytesEqual(utf8Json, memo.Bytes))
+            {
+                return memo.Val;
+            }
         }
         return DecodeJsonMiss(utf8Json);
     }
